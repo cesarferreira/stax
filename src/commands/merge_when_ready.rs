@@ -483,52 +483,21 @@ pub fn run(
             println!("{}", "Cleaning up merged branches...".dimmed());
         }
 
-        for (branch, _pr) in &merged_prs {
-            let local_deleted = Command::new("git")
-                .args(["branch", "-D", branch])
-                .current_dir(repo.workdir()?)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-
-            let remote_deleted = Command::new("git")
-                .args(["push", &remote_info.name, "--delete", branch])
-                .current_dir(repo.workdir()?)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-
-            if local_deleted {
-                let _ = crate::git::refs::delete_metadata(repo.inner(), branch);
-            }
-
-            if !quiet {
-                if local_deleted && remote_deleted {
-                    println!("  {} {} deleted", "✓".green(), branch.dimmed());
-                } else if local_deleted {
-                    println!("  {} {} deleted (local only)", "✓".green(), branch.dimmed());
-                } else if remote_deleted {
-                    println!(
-                        "  {} {} kept locally (checked out in another worktree); remote deleted, tracking metadata preserved",
-                        "warning:".yellow(),
-                        branch.dimmed()
-                    );
-                } else {
-                    println!(
-                        "  {} {} kept locally (checked out in another worktree); tracking metadata preserved",
-                        "warning:".yellow(),
-                        branch.dimmed()
-                    );
-                }
-            }
-        }
-
+        // Leave any merged branch checked out in this worktree before deleting
+        // it so `git branch -D` only fails for branches active in other worktrees.
         let checkout_after_cleanup = if scope.downstack_only {
             &scope.current
         } else {
             &scope.trunk
         };
         let _ = repo.checkout(checkout_after_cleanup);
+
+        crate::commands::merge_shared::cleanup_merged_branches(
+            &repo,
+            &remote_info.name,
+            merged_prs.iter().map(|(branch, _)| branch.as_str()),
+            quiet,
+        )?;
     }
 
     // Finish transaction
