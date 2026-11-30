@@ -305,12 +305,17 @@ impl OpReceipt {
         super::ops_dir(git_dir).join(format!("{}.json", op_id))
     }
 
-    /// Save receipt to disk
+    /// Save receipt to disk atomically (write temp file in ops dir, then rename)
     pub fn save(&self, git_dir: &Path) -> Result<()> {
-        super::ensure_ops_dir(git_dir)?;
+        let ops_dir = super::ensure_ops_dir(git_dir)?;
         let path = Self::file_path(git_dir, &self.op_id);
         let json = serde_json::to_string_pretty(self).context("Failed to serialize receipt")?;
-        std::fs::write(&path, json)
+        let mut tmp = tempfile::NamedTempFile::new_in(&ops_dir)
+            .with_context(|| format!("Failed to create temp receipt in: {}", ops_dir.display()))?;
+        std::io::Write::write_all(&mut tmp, json.as_bytes())
+            .with_context(|| format!("Failed to write receipt: {}", path.display()))?;
+        tmp.persist(&path)
+            .map_err(|e| e.error)
             .with_context(|| format!("Failed to write receipt: {}", path.display()))?;
         Ok(())
     }

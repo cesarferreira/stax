@@ -38,16 +38,11 @@ pub fn generate_op_id() -> String {
     format!("{}-{}", timestamp, suffix)
 }
 
-/// Simple random suffix generator (no external crate needed)
+/// OS-backed random suffix generator
 fn rand_suffix() -> u32 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    use std::time::SystemTime;
-
-    let mut hasher = DefaultHasher::new();
-    SystemTime::now().hash(&mut hasher);
-    std::process::id().hash(&mut hasher);
-    hasher.finish() as u32
+    let mut bytes = [0u8; 4];
+    getrandom::fill(&mut bytes).expect("getrandom failed");
+    u32::from_le_bytes(bytes)
 }
 
 /// Get the ops directory path: `.git/stax/ops/`
