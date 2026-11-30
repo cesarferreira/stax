@@ -433,9 +433,15 @@ pub fn run(
         }
 
         for (branch, _) in &merged_prs {
-            let _ = crate::git::refs::delete_metadata(repo.inner(), branch);
-            if !quiet {
-                println!("  {} metadata cleared for {}", "✓".green(), branch.dimmed());
+            match crate::git::refs::delete_metadata(repo.inner(), branch) {
+                Ok(()) if quiet => {}
+                Ok(()) => println!("  {} metadata cleared for {}", "✓".green(), branch.dimmed()),
+                Err(e) => eprintln!(
+                    "  {} could not clear metadata for {}: {}",
+                    "warning:".yellow(),
+                    branch,
+                    e
+                ),
             }
         }
     }

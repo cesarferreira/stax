@@ -13554,6 +13554,55 @@ mod forge_mock_tests {
     }
 
     #[tokio::test]
+    async fn test_merge_stack_cleanup_keeps_metadata_for_a_branch_it_could_not_delete() {
+        let fixture = setup_three_branch_stack_merge_fixture(
+            StackMergeForge::GitHub,
+            StackMergeScenario::LowerMerged,
+        )
+        .await;
+        // branch_a is checked out in a linked worktree, so `git branch -D` fails for it.
+        let linked = TempDir::new().expect("linked worktree dir");
+        let linked_path = linked.path().join("wt");
+        let add = fixture.repo.git(&[
+            "worktree",
+            "add",
+            linked_path.to_str().unwrap(),
+            &fixture.branch_a,
+        ]);
+        assert!(add.status.success(), "{}", TestRepo::stderr(&add));
+
+        let merge_output = run_stax_with_env(
+            &fixture.repo,
+            fixture.home.path(),
+            &["merge", "--stack", "--yes", "--no-sync"],
+        );
+        assert!(
+            merge_output.status.success(),
+            "merge --stack failed: {}\n{}",
+            TestRepo::stderr(&merge_output),
+            TestRepo::stdout(&merge_output)
+        );
+
+        let has_ref = |name: String| {
+            fixture
+                .repo
+                .git(&["rev-parse", "--verify", "--quiet", &name])
+                .status
+                .success()
+        };
+        assert!(has_ref(format!("refs/heads/{}", fixture.branch_a)));
+        assert!(
+            has_ref(format!("refs/branch-metadata/{}", fixture.branch_a)),
+            "a surviving branch must keep its metadata"
+        );
+        assert!(!has_ref(format!("refs/heads/{}", fixture.branch_b)));
+        assert!(
+            !has_ref(format!("refs/branch-metadata/{}", fixture.branch_b)),
+            "a deleted branch must lose its metadata"
+        );
+    }
+
+    #[tokio::test]
     async fn test_merge_stack_default_preserves_github_merged_state() {
         let fixture = setup_three_branch_stack_merge_fixture(
             StackMergeForge::GitHub,
@@ -15660,6 +15709,85 @@ exit 1
             })
             .count();
         assert_eq!(polls_after_enqueue, 2, "expected two queue status polls");
+    }
+
+    #[tokio::test]
+    async fn test_merge_queue_aborts_after_three_failed_status_polls() {
+        ensure_crypto_provider();
+        let mock_server = MockServer::start().await;
+        let pr_number = 773;
+        let (home, repo, _remote_root, branch) =
+            setup_single_pr_merge_queue(&mock_server, "queue-poll-errors", pr_number).await;
+
+        // The two pre-enqueue lookups succeed; every status poll after that is rejected.
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/test/repo/pulls/{}", pr_number)))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(github_pull_fixture(
+                    pr_number,
+                    &branch,
+                    "main",
+                    "queue-sha",
+                )),
+            )
+            .with_priority(1)
+            .up_to_n_times(2)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/test/repo/pulls/{}", pr_number)))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "message": "Bad credentials"
+            })))
+            .with_priority(2)
+            .mount(&mock_server)
+            .await;
+
+        let output = run_stax_with_token_env_and_extra_env(
+            &repo,
+            home.path(),
+            "STAX_GITHUB_TOKEN",
+            &[("STAX_TEST_MILLIS_PER_SECOND", "50")],
+            &[
+                "merge",
+                "--queue",
+                "--yes",
+                "--timeout",
+                "1",
+                "--interval",
+                "5",
+                "--no-sync",
+            ],
+        );
+
+        assert!(!output.status.success(), "{}", TestRepo::stdout(&output));
+        assert!(
+            TestRepo::stderr(&output).contains("3 polls failed in a row"),
+            "got: {}",
+            TestRepo::stderr(&output)
+        );
+
+        let requests = mock_server.received_requests().await.unwrap();
+        let enqueue_index = requests
+            .iter()
+            .position(|request| {
+                request.method.as_str() == "POST"
+                    && request.url.path() == "/graphql"
+                    && String::from_utf8_lossy(&request.body).contains("enqueuePullRequest")
+            })
+            .expect("missing enqueue mutation");
+        let polls_after_enqueue = requests
+            .iter()
+            .skip(enqueue_index + 1)
+            .filter(|request| {
+                request.method.as_str() == "GET"
+                    && request.url.path() == format!("/repos/test/repo/pulls/{}", pr_number)
+            })
+            .count();
+        assert_eq!(
+            polls_after_enqueue, 3,
+            "expected exactly three status polls"
+        );
     }
 
     #[tokio::test]

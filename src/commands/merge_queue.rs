@@ -402,6 +402,7 @@ pub fn run(
     let mut pending: Vec<(String, u64)> =
         enqueued.iter().map(|(b, pr, _)| (b.clone(), *pr)).collect();
     let mut timed_out = false;
+    let mut failed_polls = 0u32;
 
     'pending: while !pending.is_empty() {
         let elapsed = start.elapsed();
@@ -419,6 +420,7 @@ pub fn run(
         }
 
         let mut still_pending = Vec::new();
+        let mut poll_error = None;
         for (branch, pr) in &pending {
             if start.elapsed() >= timeout_duration {
                 timed_out = true;
@@ -439,10 +441,27 @@ pub fn run(
                     }
                 }
                 Ok(false) => still_pending.push((branch.clone(), *pr)),
-                Err(_) => still_pending.push((branch.clone(), *pr)),
+                Err(e) => {
+                    still_pending.push((branch.clone(), *pr));
+                    poll_error = Some(e);
+                }
             }
         }
         pending = still_pending;
+
+        // An expired token or dead network must not look like a slow queue.
+        match poll_error {
+            Some(e) => {
+                failed_polls += 1;
+                if failed_polls >= 3 {
+                    if !quiet {
+                        println!();
+                    }
+                    return Err(e.context("Could not check merge status (3 polls failed in a row)"));
+                }
+            }
+            None => failed_polls = 0,
+        }
 
         if !pending.is_empty() && !quiet {
             let names: Vec<String> = pending.iter().map(|(_, pr)| format!("#{}", pr)).collect();

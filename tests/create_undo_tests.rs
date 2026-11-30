@@ -181,6 +181,86 @@ fn create_commit_first_undo_removes_the_branch() {
     );
 }
 
+#[test]
+fn undo_restores_auto_stashed_changes() {
+    let repo = TestRepo::new();
+    repo.run_stax(&["init"]).assert_success();
+
+    repo.create_file("u.txt", "undo me content\n");
+    repo.run_stax(&["create", "-a", "-m", "undo me"])
+        .assert_success();
+    repo.create_file("wip.txt", "uncommitted work\n");
+
+    repo.run_stax(&["undo", "--yes"]).assert_success();
+
+    assert!(
+        repo.path().join("wip.txt").exists(),
+        "undo must put auto-stashed changes back"
+    );
+    let stash = repo.git(&["stash", "list"]);
+    assert!(
+        TestRepo::stdout(&stash).trim().is_empty(),
+        "auto-stash should have been popped"
+    );
+}
+
+#[test]
+fn redo_restores_auto_stashed_changes() {
+    let repo = TestRepo::new();
+    repo.run_stax(&["bc", "feature-redo"]);
+    let feature = repo.current_branch();
+    repo.create_file("feature.txt", "feature content");
+    repo.commit("Feature commit");
+    repo.run_stax(&["t"]);
+    repo.create_file("main-update.txt", "main update");
+    repo.commit("Main update");
+    repo.run_stax(&["checkout", &feature]);
+    repo.run_stax(&["restack", "--quiet"]).assert_success();
+    repo.run_stax(&["undo", "--yes"]).assert_success();
+
+    repo.create_file("wip.txt", "uncommitted work\n");
+    repo.run_stax(&["redo", "--yes"]).assert_success();
+
+    assert!(
+        repo.path().join("wip.txt").exists(),
+        "redo must put auto-stashed changes back"
+    );
+    assert!(
+        TestRepo::stdout(&repo.git(&["stash", "list"]))
+            .trim()
+            .is_empty()
+    );
+}
+
+#[test]
+fn undo_keeps_the_stash_and_says_so_when_it_cannot_be_restored() {
+    let repo = TestRepo::new();
+    repo.run_stax(&["init"]).assert_success();
+
+    // The new branch deletes a file that main tracks. Recreating it untracked
+    // means the stash cannot be re-applied once undo is back on main.
+    repo.create_file("m.txt", "tracked on main\n");
+    repo.commit("Add m.txt");
+    repo.git(&["rm", "-q", "m.txt"]).assert_success();
+    repo.run_stax(&["create", "-a", "-m", "undo me"])
+        .assert_success();
+    repo.create_file("m.txt", "recreated, uncommitted\n");
+
+    let out = repo.run_stax(&["undo", "--yes"]);
+    out.assert_success();
+    assert!(
+        TestRepo::stderr(&out).contains("git stash pop"),
+        "expected a recovery hint, got: {}",
+        TestRepo::stderr(&out)
+    );
+    assert!(
+        !TestRepo::stdout(&repo.git(&["stash", "list"]))
+            .trim()
+            .is_empty(),
+        "the stash must survive a failed pop"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn create_hook_failure_writes_no_receipt() {

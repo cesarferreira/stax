@@ -9,7 +9,6 @@
 //! `st lane` invocations don't race on the same slot.
 
 use anyhow::{Context, Result};
-use fs4::FileExt;
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
@@ -114,7 +113,13 @@ pub fn save(dir: &Path, pool: &Pool) -> Result<()> {
         .with_context(|| format!("Failed to create pool directory {}", dir.display()))?;
     let path = manifest_path(dir);
     let content = serde_json::to_string_pretty(pool)?;
-    std::fs::write(&path, content)
+    // Temp file + rename: an interrupted write must not leave half a manifest.
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("Failed to write pool manifest {}", path.display()))?;
+    std::io::Write::write_all(&mut tmp, content.as_bytes())
+        .with_context(|| format!("Failed to write pool manifest {}", path.display()))?;
+    tmp.persist(&path)
+        .map_err(|e| e.error)
         .with_context(|| format!("Failed to write pool manifest {}", path.display()))?;
     Ok(())
 }
@@ -132,7 +137,7 @@ pub fn with_lock<T>(dir: &Path, f: impl FnOnce(&mut Pool) -> Result<T>) -> Resul
         .truncate(false)
         .open(lock_path(dir))
         .with_context(|| format!("Failed to open pool lock in {}", dir.display()))?;
-    <std::fs::File as FileExt>::lock(&lock_file).context("Failed to acquire pool lock")?;
+    lock_file.lock().context("Failed to acquire pool lock")?;
 
     let result = (|| {
         let mut pool = load(dir)?;
@@ -141,7 +146,7 @@ pub fn with_lock<T>(dir: &Path, f: impl FnOnce(&mut Pool) -> Result<T>) -> Resul
         Ok(value)
     })();
 
-    let _ = <std::fs::File as FileExt>::unlock(&lock_file);
+    let _ = lock_file.unlock();
     result
 }
 

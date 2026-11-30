@@ -159,7 +159,7 @@ impl GiteaClient {
 
     pub async fn find_open_pr_by_head(&self, branch: &str) -> Result<Option<PrInfoWithHead>> {
         let url = format!("{}?state=open&limit=50", self.repo_url("/pulls"));
-        let prs: Vec<GiteaPull> = get_json(&self.client, &url).await?;
+        let prs: Vec<GiteaPull> = super::get_json_pages(&self.client, &url).await?;
         Ok(prs
             .into_iter()
             .find(|pr| pr.head.ref_name == branch)
@@ -171,7 +171,7 @@ impl GiteaClient {
     }
 
     pub async fn list_open_prs_by_head(&self) -> Result<HashMap<String, PrInfoWithHead>> {
-        let prs: Vec<GiteaPull> = get_json(
+        let prs: Vec<GiteaPull> = super::get_json_pages(
             &self.client,
             &format!("{}?state=open&limit=50", self.repo_url("/pulls")),
         )
@@ -749,6 +749,70 @@ mod tests {
         let pr = prs.get("feature-a").unwrap();
         assert_eq!(pr.info.number, 3);
         assert_eq!(pr.info.base, "main");
+    }
+
+    fn gitea_pull(number: u64) -> serde_json::Value {
+        serde_json::json!({
+            "number": number,
+            "state": "open",
+            "title": "Feature",
+            "body": "body",
+            "draft": false,
+            "mergeable": true,
+            "mergeable_state": "clean",
+            "merged": false,
+            "head": { "ref": format!("b{number}"), "sha": "abc123", "label": "org:b" },
+            "base": { "ref": "main", "sha": "def456", "label": "org:main" }
+        })
+    }
+
+    #[tokio::test]
+    async fn test_list_open_prs_by_head_follows_pages() {
+        ensure_crypto_provider();
+        let server = MockServer::start().await;
+        unsafe { std::env::set_var("STAX_GITEA_TOKEN", "test-token") };
+
+        let pull = gitea_pull;
+        // The server caps pages at 2 items (below the requested limit=50) and
+        // reports the real total, as Gitea does with MAX_RESPONSE_ITEMS.
+        for (page, body) in [("1", vec![pull(1), pull(2)]), ("2", vec![pull(3)])] {
+            Mock::given(method("GET"))
+                .and(path("/repos/org/repo/pulls"))
+                .and(query_param("page", page))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("x-total-count", "3")
+                        .set_body_json(body),
+                )
+                .mount(&server)
+                .await;
+        }
+
+        let client = GiteaClient::new(&remote_info(&server)).unwrap();
+        let prs = client.list_open_prs_by_head().await.unwrap();
+        assert_eq!(prs.len(), 3);
+        let found = client.find_open_pr_by_head("b3").await.unwrap();
+        assert_eq!(found.unwrap().info.number, 3);
+    }
+
+    #[tokio::test]
+    async fn test_list_open_prs_by_head_stops_without_paging_headers() {
+        ensure_crypto_provider();
+        let server = MockServer::start().await;
+        unsafe { std::env::set_var("STAX_GITEA_TOKEN", "test-token") };
+
+        // No paging headers: one request, even though the page is not empty.
+        Mock::given(method("GET"))
+            .and(path("/repos/org/repo/pulls"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([gitea_pull(1)])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = GiteaClient::new(&remote_info(&server)).unwrap();
+        assert_eq!(client.list_open_prs_by_head().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

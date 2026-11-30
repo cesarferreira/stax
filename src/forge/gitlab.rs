@@ -225,7 +225,7 @@ impl GitLabClient {
     }
 
     pub async fn list_open_prs_by_head(&self) -> Result<HashMap<String, PrInfoWithHead>> {
-        let prs: Vec<GitLabMr> = get_json(
+        let prs: Vec<GitLabMr> = super::get_json_pages(
             &self.client,
             &self.project_url("/merge_requests?state=opened&per_page=100"),
         )
@@ -1136,6 +1136,46 @@ mod tests {
         assert_eq!(pr.info.number, 7);
         assert_eq!(pr.info.state, "OPEN");
         assert_eq!(pr.info.base, "main");
+    }
+
+    #[tokio::test]
+    async fn test_list_open_prs_by_head_follows_next_page_header() {
+        ensure_crypto_provider();
+        let server = MockServer::start().await;
+        unsafe { std::env::set_var("STAX_GITLAB_TOKEN", "test-token") };
+
+        for (page, next, iid) in [("1", "2", 7), ("2", "", 8)] {
+            Mock::given(method("GET"))
+                .and(path("/projects/group%2Fsubgroup%2Frepo/merge_requests"))
+                .and(query_param("page", page))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("x-next-page", next)
+                        .set_body_json(serde_json::json!([
+                            {
+                                "iid": iid,
+                                "title": "Feature",
+                                "state": "opened",
+                                "draft": false,
+                                "source_branch": format!("feature-{iid}"),
+                                "target_branch": "main",
+                                "description": "body",
+                                "merge_status": "can_be_merged",
+                                "detailed_merge_status": "mergeable",
+                                "web_url": "https://gitlab.example.com/group/subgroup/repo/-/merge_requests/1",
+                                "sha": "abc123"
+                            }
+                        ])),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let client = GitLabClient::new(&remote_info(&server)).unwrap();
+        let prs = client.list_open_prs_by_head().await.unwrap();
+        assert_eq!(prs.len(), 2);
+        assert_eq!(prs.get("feature-8").unwrap().info.number, 8);
     }
 
     #[tokio::test]
