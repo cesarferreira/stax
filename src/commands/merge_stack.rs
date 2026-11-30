@@ -1198,14 +1198,25 @@ fn cleanup_local_stack(repo: &GitRepo, scope: &StackMergeScope, quiet: bool) -> 
 
     for branch in &scope.to_merge {
         let local_deleted = repo.delete_branch(&branch.branch, true).is_ok();
-        let _ = crate::git::refs::delete_metadata(repo.inner(), &branch.branch);
+        // Keep parent/PR metadata when the branch survives (e.g. checked out in another worktree).
+        let kept =
+            !local_deleted && crate::git::local_branch_exists_in(repo.workdir()?, &branch.branch);
+        if !kept {
+            let _ = crate::git::refs::delete_metadata(repo.inner(), &branch.branch);
+        }
 
         if !quiet {
             if local_deleted {
                 println!("  {} {} deleted", "✓".green(), branch.branch.dimmed());
+            } else if kept {
+                println!(
+                    "  {} {} kept locally (checked out elsewhere); tracking metadata preserved",
+                    "○".yellow(),
+                    branch.branch.dimmed()
+                );
             } else {
                 println!(
-                    "  {} {} kept (checked out elsewhere or already removed)",
+                    "  {} {} already removed",
                     "○".yellow(),
                     branch.branch.dimmed()
                 );

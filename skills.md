@@ -355,9 +355,10 @@ stax merge --no-sync               # Skip post-merge sync
 stax merge-when-ready              # Backward-compatible alias
 
 # For merge --queue, timeout is a hard polling deadline: cap the final sleep to
-# the remaining budget and never poll the forge at or after the deadline.
+# the remaining budget and never poll the forge at or after the deadline. Three
+# failed status polls in a row (expired token, network down) abort with an error.
 
-stax rs                            # Sync trunk + clean merged; report closed-but-unmerged PR branches without deleting
+stax rs                            # Sync trunk + clean merged; report closed-but-unmerged PR branches without deleting; branches with unpushed commits are kept
 # In st web, Sync is confirmed and uses the active repository (not server cwd):
 # fetch + trunk update + merged-local cleanup; clean tree required, no stash/restack.
 # Refresh remains read-only. The stack pane auto-fits long names; drag/Arrow-resize
@@ -622,7 +623,9 @@ stax abort                         # Abort in-progress rebase/conflict flow
 
 stax undo                          # Undo last risky operation
 stax undo <op-id>                  # Undo a specific operation
-stax undo --no-push                # Undo locally only
+stax undo --no-push                # Undo locally only (default also restores remote branches; fails if the remote moved since)
+# Dirty tree: undo/redo stash it (prompt or --yes) and restore it afterwards
+# undo/redo refuse when a branch changed since the operation; undo of a submit restores the remote branches only
 stax redo                          # Re-apply last undone operation
 stax redo <op-id> --no-push        # Redo locally only
 

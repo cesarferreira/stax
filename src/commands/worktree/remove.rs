@@ -161,22 +161,18 @@ fn try_park_slot(
         return Ok(false);
     }
 
-    let idle_count = pool::load(worktrees_dir)?.idle_count();
-    if idle_count >= config.worktree.max_idle_slots {
-        return Ok(false);
-    }
-
     let trunk = repo.trunk_branch()?;
-    repo.park_slot(&worktree.path, &trunk)?;
-
     let path = worktree.path.clone();
     let branch = worktree.branch.clone();
+    // Check capacity and park under one lock so two removals cannot both take the last slot.
     pool::with_lock(worktrees_dir, |pool| {
+        if pool.idle_count() >= config.worktree.max_idle_slots {
+            return Ok(false);
+        }
+        repo.park_slot(&path, &trunk)?;
         pool.mark_idle(&path, branch);
-        Ok(())
-    })?;
-
-    Ok(true)
+        Ok(true)
+    })
 }
 
 pub(crate) fn run_real_remove(

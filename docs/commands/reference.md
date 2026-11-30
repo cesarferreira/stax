@@ -37,7 +37,7 @@ Merged-branch CI history recording is throttled by `[sync] ci_history_interval_d
 | `st stack unlink [<stack-number>]` | | Unstack a remote native Stack by number, or the active locally tracked stack when omitted |
 | `st merge` | | Cascade-merge from bottom to current (see flags below) |
 | `st merge-when-ready` | `mwr` | Backward-compatible alias for `st merge --when-ready` |
-| `st sync` | `rs` | Pull trunk, delete merged branches (incl. squash merges), report closed-but-unmerged PR branches without deleting them, reparent children, and move you to the next branch of the stack if yours was deleted |
+| `st sync` | `rs` | Pull trunk, delete merged branches (incl. squash merges), report closed-but-unmerged PR branches without deleting them, keep merged or remote-deleted branches that still have unpushed commits, reparent children, and move you to the next branch of the stack if yours was deleted |
 | `st sync --restack` | `rs --restack` | `sync` **plus** rebase current stack onto updated parents |
 | `st sync --delete-upstream-gone` | | Also delete local branches whose upstream tracking ref is gone, except known closed-but-unmerged PRs |
 | `st sync --get` | `rs --get` | Before restacking, fetch each branch of the current stack (every tracked branch when on trunk) from its own remote ref and fast-forward/rebase the local branch onto it — for reconciling a stack after another machine rebased and force-pushed it; see [multi-machine workflows](../workflows/multi-machine.md) |
@@ -77,7 +77,7 @@ Merged-branch CI history recording is throttled by `[sync] ci_history_interval_d
 - `st merge --stack` — GitHub/GitLab stack merge: target every selected PR/MR to trunk, merge only the selected tip with SHA-preserving `merge`, and poll lower items for authoritative merged state; timed-out items stay open. Multi-PR GitHub `rebase`/`squash` fails before mutation because rewritten SHAs prevent genuine lower-PR merged state; a single selected GitHub PR may still use them. GitLab first verifies project merge settings, sends `squash: false`, and rejects explicit `rebase`/`squash`. Gitea/Forgejo is unsupported
 - `st merge --stack --full` — include descendants above the current branch and land the full stack through the actual stack tip
 - `st merge --remote` — merge entirely via GitHub API, no local git operations (GitHub only)
-- `st merge --queue` — enqueue PRs into GitHub merge queue / GitLab merge trains, polling only within the configured timeout deadline
+- `st merge --queue` — enqueue PRs into GitHub merge queue / GitLab merge trains, polling only within the configured timeout deadline; three failed status polls in a row (expired token, network down) abort with an error
 
 See also: [Merge and cascade](../workflows/merge-and-cascade.md)
 

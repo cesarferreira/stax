@@ -112,6 +112,16 @@ fn sync_undo_restores_a_merged_branch_at_its_old_tip() {
         resolve_ref(&repo, &format!("refs/branch-metadata/{feature}")).is_none(),
         "metadata ref for {feature} should have been deleted by sync"
     );
+    // Precondition for the remote assertion below: sync push-deleted the branch.
+    let remote_before_undo = repo.git(&[
+        "ls-remote",
+        &repo.remote_path().expect("remote path").to_string_lossy(),
+        &format!("refs/heads/{feature}"),
+    ]);
+    assert!(
+        TestRepo::stdout(&remote_before_undo).trim().is_empty(),
+        "sync should have deleted the remote branch"
+    );
 
     // Now undo.
     let undo_out = repo.run_stax(&["undo", "--yes"]);
@@ -136,6 +146,124 @@ fn sync_undo_restores_a_merged_branch_at_its_old_tip() {
     assert!(
         resolve_ref(&repo, &format!("refs/branch-metadata/{feature}")).is_some(),
         "undo should restore the metadata ref for {feature}"
+    );
+
+    // The push-deleted remote branch is restored too, without moving the local one.
+    let remote = repo.remote_path().expect("remote path");
+    let remote_tip = repo.git(&[
+        "ls-remote",
+        &remote.to_string_lossy(),
+        &format!("refs/heads/{feature}"),
+    ]);
+    assert!(
+        TestRepo::stdout(&remote_tip).starts_with(&feature_sha_before),
+        "undo should restore the remote branch, got: {}",
+        TestRepo::stdout(&remote_tip)
+    );
+}
+
+/// When sync's remote push-delete is rejected, the remote branch never moved,
+/// so undo's remote restore must be a no-op rather than a lease failure.
+#[cfg(unix)]
+#[test]
+fn sync_undo_succeeds_when_the_remote_delete_was_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = TestRepo::new_with_remote();
+    repo.run_stax(&["bc", "feature-a"]);
+    let feature = repo.current_branch();
+    repo.create_file("feature-a.txt", "feature content");
+    repo.commit("Feature A commit");
+    let feature_sha_before = repo.get_commit_sha(&feature);
+    repo.git(&["push", "-u", "origin", &feature]);
+
+    repo.run_stax(&["t"]);
+    repo.merge_branch_on_remote(&feature);
+    repo.git(&["pull", "origin", "main"]);
+
+    // Remote refuses branch deletions (new value is all zeros).
+    let remote = repo.remote_path().expect("remote path");
+    let hook = remote.join("hooks").join("update");
+    std::fs::create_dir_all(hook.parent().unwrap()).expect("create hooks dir");
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\ncase \"$3\" in *[!0]*) exit 0;; *) exit 1;; esac\n",
+    )
+    .expect("write update hook");
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod hook");
+
+    let sync_out = repo.run_stax(&["sync", "--force"]);
+    assert!(
+        sync_out.status.success(),
+        "sync failed: {}",
+        TestRepo::stderr(&sync_out)
+    );
+    assert!(!branch_exists(&repo, &feature));
+    // Precondition: the hook really kept the remote branch in place.
+    let remote_after_sync = repo.git(&[
+        "ls-remote",
+        &remote.to_string_lossy(),
+        &format!("refs/heads/{feature}"),
+    ]);
+    assert!(
+        TestRepo::stdout(&remote_after_sync).starts_with(&feature_sha_before),
+        "remote delete should have been rejected"
+    );
+
+    let undo_out = repo.run_stax(&["undo", "--yes"]);
+    assert!(
+        undo_out.status.success(),
+        "undo failed: {}",
+        TestRepo::stderr(&undo_out)
+    );
+    assert_eq!(repo.get_commit_sha(&feature), feature_sha_before);
+    let remote_tip = repo.git(&[
+        "ls-remote",
+        &remote.to_string_lossy(),
+        &format!("refs/heads/{feature}"),
+    ]);
+    assert!(TestRepo::stdout(&remote_tip).starts_with(&feature_sha_before));
+}
+
+/// If the remote branch was recreated after sync deleted it, undo must refuse
+/// to overwrite it and exit non-zero instead of reporting success.
+#[test]
+fn sync_undo_fails_when_the_remote_branch_moved_since() {
+    let repo = TestRepo::new_with_remote();
+    repo.run_stax(&["bc", "feature-a"]);
+    let feature = repo.current_branch();
+    repo.create_file("feature-a.txt", "feature content");
+    repo.commit("Feature A commit");
+    let feature_sha_before = repo.get_commit_sha(&feature);
+    repo.git(&["push", "-u", "origin", &feature]);
+
+    repo.run_stax(&["t"]);
+    repo.merge_branch_on_remote(&feature);
+    repo.git(&["pull", "origin", "main"]);
+    let sync_out = repo.run_stax(&["sync", "--force"]);
+    assert!(sync_out.status.success(), "{}", TestRepo::stderr(&sync_out));
+
+    // Someone else recreates the branch on the remote, and a later fetch
+    // teaches the local tracking ref about it.
+    let remote = repo.remote_path().expect("remote path");
+    let remote = remote.to_string_lossy().to_string();
+    let main_sha = repo.get_commit_sha("main");
+    let push = repo.git(&["push", &remote, &format!("main:refs/heads/{feature}")]);
+    assert!(push.status.success(), "{}", TestRepo::stderr(&push));
+    assert!(repo.git(&["fetch", "origin"]).status.success());
+
+    let undo_out = repo.run_stax(&["undo", "--yes"]);
+    assert!(!undo_out.status.success(), "undo should fail");
+    assert!(
+        TestRepo::stderr(&undo_out).contains("Failed to restore remote refs"),
+        "got: {}",
+        TestRepo::stderr(&undo_out)
+    );
+    assert_eq!(repo.get_commit_sha(&feature), feature_sha_before);
+    let remote_tip = repo.git(&["ls-remote", &remote, &format!("refs/heads/{feature}")]);
+    assert!(
+        TestRepo::stdout(&remote_tip).starts_with(&main_sha),
+        "the recreated remote branch must not be overwritten"
     );
 }
 

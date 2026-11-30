@@ -425,10 +425,11 @@ pub(crate) fn rebase_and_finalize_remaining_branch(
     let fetch_timer = LiveTimer::maybe_new(!quiet, "Fetching latest...");
     let fetch_ok = fetch_remote_for_descendant_rebase(repo, remote_name)?;
     if !fetch_ok {
-        LiveTimer::maybe_finish_warn(fetch_timer, "warning");
-    } else {
-        LiveTimer::maybe_finish_ok(fetch_timer, "done");
+        // Skip this branch rather than rebase it onto a stale parent.
+        LiveTimer::maybe_finish_err(fetch_timer, "failed (skipped)");
+        return Ok(());
     }
+    LiveTimer::maybe_finish_ok(fetch_timer, "done");
 
     let remaining_timer = LiveTimer::maybe_new(
         !quiet,

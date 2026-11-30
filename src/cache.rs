@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use fs4::FileExt;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -22,7 +21,7 @@ struct CacheLock {
 
 impl Drop for CacheLock {
     fn drop(&mut self) {
-        let _ = <File as FileExt>::unlock(&self.file);
+        let _ = self.file.unlock();
     }
 }
 
@@ -42,8 +41,8 @@ fn acquire_cache_lock(cache_path: &Path, mode: LockMode) -> Result<CacheLock> {
         .open(&lock_path)
         .with_context(|| format!("failed to open cache lock {}", lock_path.display()))?;
     match mode {
-        LockMode::Shared => <File as FileExt>::lock_shared(&file),
-        LockMode::Exclusive => <File as FileExt>::lock(&file),
+        LockMode::Shared => file.lock_shared(),
+        LockMode::Exclusive => file.lock(),
     }
     .with_context(|| format!("failed to lock cache {}", cache_path.display()))?;
     Ok(CacheLock { file })

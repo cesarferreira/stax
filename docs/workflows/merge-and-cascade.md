@@ -8,7 +8,7 @@ Cascade-merges PRs from the bottom of your stack up to your current branch. For 
 
 1. Waits for readiness (CI + approvals + mergeability) unless `--no-wait`, or `--ignore-failed-ci` to proceed despite a red CI rollup
 2. Merges with the selected strategy
-3. Rebases the next branch onto updated trunk
+3. Fetches, then rebases the next branch onto updated trunk. If the fetch fails, the merge stops there instead of rebasing onto a stale trunk; run it again once the remote is reachable
 4. Updates the next PR base
 5. Force-pushes the updated branch
 6. Repeats

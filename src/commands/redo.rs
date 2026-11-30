@@ -51,6 +51,7 @@ pub fn run(op_id: Option<String>, yes: bool, no_push: bool, quiet: bool) -> Resu
         repo.rebase_abort()?;
     }
 
+    let mut stashed = false;
     // Check for dirty working tree
     if repo.is_dirty()? {
         if quiet {
@@ -67,7 +68,7 @@ pub fn run(op_id: Option<String>, yes: bool, no_push: bool, quiet: bool) -> Resu
         };
 
         if stash {
-            repo.stash_push()?;
+            stashed = repo.stash_push()?;
             if !quiet {
                 println!("  {} Stashed working tree changes.", "✓".green());
             }
@@ -81,11 +82,13 @@ pub fn run(op_id: Option<String>, yes: bool, no_push: bool, quiet: bool) -> Resu
         println!("{}", "Restoring refs to after-state...".bold());
     }
 
-    let operation = RepositorySession::open(repo.workdir()?)?.redo_transaction(
-        Some(&receipt.op_id),
-        false,
-        &mut NoopOperationReporter,
-    )?;
+    let redone = RepositorySession::open(repo.workdir()?).and_then(|session| {
+        Ok(session.redo_transaction(Some(&receipt.op_id), false, &mut NoopOperationReporter)?)
+    });
+    if stashed {
+        super::undo::pop_auto_stash(&repo, quiet);
+    }
+    let operation = redone?;
     let restored_count = match operation.outcome {
         OperationOutcome::TransactionRedone { changed_refs, .. } => changed_refs.len(),
         _ => 0,
@@ -166,6 +169,7 @@ fn restore_remote_refs_after(repo: &GitRepo, receipt: &OpReceipt, quiet: bool) -
         println!();
         println!("{}", "Restoring remote refs to after-state...".bold());
     }
+    let mut failed = Vec::new();
 
     for entry in &receipt.remote_refs {
         if let Some(oid_after) = &entry.oid_after {
@@ -191,10 +195,14 @@ fn restore_remote_refs_after(repo: &GitRepo, receipt: &OpReceipt, quiet: bool) -
                     if !quiet {
                         println!("{}", format!("failed: {}", e).red());
                     }
+                    failed.push(format!("{}: {}", entry.branch, e));
                 }
             }
         }
     }
 
+    if !failed.is_empty() {
+        anyhow::bail!("Failed to restore remote refs:\n  {}", failed.join("\n  "));
+    }
     Ok(())
 }

@@ -4430,31 +4430,31 @@ fn print_verbose_network_summary(
 
     println!();
     println!("{}", "Phase timings:".bold());
-    println!("  {:<28} {}", "planning", format_duration(timings.planning));
+    println!(
+        "  {:<28} {}",
+        "planning",
+        crate::duration_fmt::format_elapsed(timings.planning)
+    );
     println!(
         "  {:<28} {}",
         "open PR discovery",
-        format_duration(timings.open_pr_discovery)
+        crate::duration_fmt::format_elapsed(timings.open_pr_discovery)
     );
     println!(
         "  {:<28} {}",
         "create/update PRs",
-        format_duration(timings.pr_create_update)
+        crate::duration_fmt::format_elapsed(timings.pr_create_update)
     );
     println!(
         "  {:<28} {}",
         "stack links",
-        format_duration(timings.stack_links)
+        crate::duration_fmt::format_elapsed(timings.stack_links)
     );
     println!(
         "  {:<28} {}",
         "full-scan fallbacks",
         full_scan_fallbacks.to_string().cyan()
     );
-}
-
-fn format_duration(duration: Duration) -> String {
-    crate::duration_fmt::format_elapsed(duration)
 }
 
 #[cfg(test)]

@@ -94,4 +94,10 @@ See [Configuration](../configuration/index.md) for the full config reference.
 - `--yes` — auto-approve prompts
 - `--no-push` — restore local branches only
 
-If the operation force-pushed remote branches, stax offers to restore them too.
+If the operation force-pushed or deleted remote branches, stax offers to restore them too. Each restore is lease-protected: if the remote branch moved since the operation, the push is refused and `st undo` exits non-zero after restoring local branches.
+
+A dirty working tree is stashed (prompt, or automatically with `--yes`) and restored after the undo or redo. If restoring fails, the stash is kept and stax prints a `git stash pop` hint.
+
+For operations that completed successfully, `st undo` and `st redo` refuse to run when a branch has changed since the operation (it is at neither the commit the operation started from nor the one it left). Undoing would discard those newer commits, so undo the newer operations first or move the branch yourself with git.
+
+An operation that only pushed, such as `st submit --no-pr`, can be undone too: `st undo` puts the remote branches back to what they were before the push and leaves your local branches alone. With `--no-push` there is nothing to undo, so it fails.

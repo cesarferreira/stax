@@ -1512,6 +1512,25 @@ fn wt_remove_without_name_removes_current_worktree() {
 }
 
 #[test]
+fn wt_remove_accepts_a_relative_path() {
+    let repo = TestRepo::new();
+    let home = repo.clean_home();
+    repo.run_stax_with_env(&["status"], &[("HOME", home.as_str())])
+        .assert_success();
+    // Directory name differs from the branch, so only the path can match.
+    repo.git(&["worktree", "add", "-b", "rel-branch", "rel-dir"])
+        .assert_success();
+    let worktree_path = repo.path().join("rel-dir");
+
+    repo.run_stax_with_env(&["wt", "rm", "./rel-dir/."], &[("HOME", home.as_str())])
+        .assert_success();
+    assert!(
+        !worktree_path.exists(),
+        "expected the worktree at the relative path to be removed"
+    );
+}
+
+#[test]
 fn wt_remove_delete_branch_from_current_worktree_removes_branch_too() {
     let repo = TestRepo::new();
     let home = repo.clean_home();

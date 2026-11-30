@@ -364,10 +364,16 @@ pub fn run(
             let fetch_timer = LiveTimer::maybe_new(!quiet, "Fetching latest...");
             let fetch_ok = fetch_remote_for_descendant_rebase(&repo, &remote_info.name)?;
             if !fetch_ok {
-                LiveTimer::maybe_finish_warn(fetch_timer, "warning");
-            } else {
-                LiveTimer::maybe_finish_ok(fetch_timer, "done");
+                // Rebasing onto a stale remote trunk would leave out the commit just merged.
+                LiveTimer::maybe_finish_err(fetch_timer, "failed");
+                failed_pr = Some((
+                    next_branch.branch.clone(),
+                    next_pr,
+                    "Fetch failed; not rebasing onto a stale trunk".to_string(),
+                ));
+                break;
             }
+            LiveTimer::maybe_finish_ok(fetch_timer, "done");
 
             // Rebase next branch onto trunk
             let rebase_timer = LiveTimer::maybe_new(

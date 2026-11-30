@@ -1006,6 +1006,33 @@ async fn get_json<T: DeserializeOwned>(client: &Client, url: &str) -> Result<T> 
     parse_json_response(response).await
 }
 
+/// GET every page of a list endpoint; `url` already carries its query string.
+/// Follows GitLab's `x-next-page` and Gitea's `x-total-count` headers, so a
+/// server-side page-size cap cannot hide later pages.
+async fn get_json_pages<T: DeserializeOwned>(client: &Client, url: &str) -> Result<Vec<T>> {
+    let mut all = Vec::new();
+    // Capped so a server that keeps advertising more pages cannot loop forever.
+    for page in 1..=100 {
+        let response = client.get(format!("{url}&page={page}")).send().await?;
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        let has_next = header("x-next-page").is_some_and(|next| !next.is_empty());
+        let total = header("x-total-count").and_then(|total| total.parse::<usize>().ok());
+        let items: Vec<T> = parse_json_response(response).await?;
+        let got = items.len();
+        all.extend(items);
+        if got == 0 || !(has_next || total.is_some_and(|total| all.len() < total)) {
+            break;
+        }
+    }
+    Ok(all)
+}
+
 async fn post_json<T: DeserializeOwned, B: Serialize>(
     client: &Client,
     url: &str,

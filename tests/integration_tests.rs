@@ -436,12 +436,22 @@ fn list_remote_heads(repo: &TestRepo) -> Vec<String> {
 }
 
 fn write_branch_pr_metadata(repo: &TestRepo, branch: &str, parent_branch: &str, pr_number: u64) {
+    write_branch_pr_metadata_with_state(repo, branch, parent_branch, pr_number, "OPEN");
+}
+
+fn write_branch_pr_metadata_with_state(
+    repo: &TestRepo,
+    branch: &str,
+    parent_branch: &str,
+    pr_number: u64,
+    state: &str,
+) {
     let metadata = serde_json::json!({
         "parentBranchName": parent_branch,
         "parentBranchRevision": repo.get_commit_sha(parent_branch),
         "prInfo": {
             "number": pr_number,
-            "state": "OPEN"
+            "state": state
         }
     });
 
@@ -5938,6 +5948,155 @@ fn test_sync_notes_closed_pr_with_extra_local_commits() {
         stdout.contains("closed"),
         "Expected sync output to mention the closed PR, got: {}",
         stdout
+    );
+}
+
+#[test]
+fn test_sync_spares_merged_pr_branch_with_commits_added_after_the_push() {
+    let repo = TestRepo::new_with_remote();
+    repo.run_stax(&["bc", "feature-merged-then-more"]);
+    let branch = repo.current_branch();
+    repo.create_file("feature.txt", "feature content");
+    repo.commit("Feature commit");
+    repo.git(&["push", "-u", "origin", &branch]);
+    write_branch_pr_metadata_with_state(&repo, &branch, "main", 301, "MERGED");
+
+    repo.create_file("extra.txt", "never pushed");
+    repo.commit("Extra unpushed commit");
+    let tip = repo.get_commit_sha(&branch);
+    repo.run_stax(&["t"]);
+
+    let output = repo.run_stax(&["sync", "--force"]);
+    assert!(output.status.success(), "{}", TestRepo::stderr(&output));
+    assert!(
+        repo.list_branches().iter().any(|b| b == &branch),
+        "a merged-PR branch with unpushed commits must survive sync"
+    );
+    assert_eq!(repo.get_commit_sha(&branch), tip);
+    let stdout = TestRepo::stdout(&output).to_lowercase();
+    assert!(
+        stdout.contains("not deleting") && stdout.contains("merged"),
+        "expected a note explaining why the branch was kept, got: {stdout}"
+    );
+}
+
+#[test]
+fn test_sync_spares_branch_with_unpushed_commits_when_its_remote_branch_was_deleted() {
+    let repo = TestRepo::new_with_remote();
+    repo.run_stax(&["bc", "feature-remote-gone"]);
+    let branch = repo.current_branch();
+    repo.create_file("feature.txt", "feature content");
+    repo.commit("Feature commit");
+    repo.git(&["push", "-u", "origin", &branch]);
+    write_branch_pr_metadata(&repo, &branch, "main", 302);
+
+    repo.create_file("extra.txt", "never pushed");
+    repo.commit("Extra unpushed commit");
+    let tip = repo.get_commit_sha(&branch);
+
+    // Someone else deletes the remote branch; the PR was never merged. Done
+    // inside the bare repo: a `git push` from here would also drop our
+    // tracking ref, which a deletion by someone else does not.
+    let remote = repo.remote_path().expect("remote path");
+    let delete = repo.git(&[
+        "--git-dir",
+        &remote.to_string_lossy(),
+        "update-ref",
+        "-d",
+        &format!("refs/heads/{branch}"),
+    ]);
+    assert!(delete.status.success(), "{}", TestRepo::stderr(&delete));
+    repo.run_stax(&["t"]);
+
+    let output = repo.run_stax(&["sync", "--force"]);
+    assert!(output.status.success(), "{}", TestRepo::stderr(&output));
+    assert!(
+        repo.list_branches().iter().any(|b| b == &branch),
+        "a branch with unpushed commits must survive its remote branch being deleted"
+    );
+    assert_eq!(repo.get_commit_sha(&branch), tip);
+
+    // The stale tracking ref is gone (so a later submit's lease is truthful),
+    // yet a second sync still knows what was pushed and spares the branch.
+    assert!(
+        !repo
+            .git(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("origin/{branch}")
+            ])
+            .status
+            .success(),
+        "the tracking ref of a deleted remote branch must be pruned"
+    );
+    let output = repo.run_stax(&["sync", "--force"]);
+    assert!(output.status.success(), "{}", TestRepo::stderr(&output));
+    assert_eq!(
+        repo.get_commit_sha(&branch),
+        tip,
+        "second sync must spare it too"
+    );
+
+    // And the spared branch can be pushed again. Submit needs a forge-shaped
+    // remote URL, so point origin at one that resolves to the same bare repo.
+    let remote_path = remote.to_string_lossy().to_string();
+    let forge_url = "https://github.com/test-owner/test-repo.git";
+    for args in [
+        vec!["remote", "set-url", "origin", forge_url],
+        vec!["remote", "set-url", "--push", "origin", &remote_path],
+        vec![
+            "config",
+            "--local",
+            &format!("url.file://{}.insteadOf", remote_path.trim_end_matches('/')),
+            forge_url,
+        ],
+    ] {
+        let out = repo.git(&args);
+        assert!(out.status.success(), "{}", TestRepo::stderr(&out));
+    }
+    repo.run_stax(&["checkout", &branch]);
+    let submit = repo.run_stax(&["branch", "submit", "--no-pr", "--yes", "--no-fetch"]);
+    assert!(
+        submit.status.success(),
+        "submit of a spared branch failed: {}\n{}",
+        TestRepo::stderr(&submit),
+        TestRepo::stdout(&submit)
+    );
+    let remote_tip = repo.git(&[
+        "ls-remote",
+        &remote.to_string_lossy(),
+        &format!("refs/heads/{branch}"),
+    ]);
+    assert!(TestRepo::stdout(&remote_tip).starts_with(&tip));
+}
+
+#[test]
+fn test_sync_still_deletes_fully_pushed_branch_when_its_remote_branch_was_deleted() {
+    let repo = TestRepo::new_with_remote();
+    repo.run_stax(&["bc", "feature-remote-gone-pushed"]);
+    let branch = repo.current_branch();
+    repo.create_file("feature.txt", "feature content");
+    repo.commit("Feature commit");
+    repo.git(&["push", "-u", "origin", &branch]);
+    write_branch_pr_metadata(&repo, &branch, "main", 303);
+
+    let remote = repo.remote_path().expect("remote path");
+    let delete = repo.git(&[
+        "--git-dir",
+        &remote.to_string_lossy(),
+        "update-ref",
+        "-d",
+        &format!("refs/heads/{branch}"),
+    ]);
+    assert!(delete.status.success(), "{}", TestRepo::stderr(&delete));
+    repo.run_stax(&["t"]);
+
+    let output = repo.run_stax(&["sync", "--force"]);
+    assert!(output.status.success(), "{}", TestRepo::stderr(&output));
+    assert!(
+        !repo.list_branches().iter().any(|b| b == &branch),
+        "everything on the branch was pushed, so cleanup still applies"
     );
 }
 
@@ -12251,8 +12410,23 @@ mod forge_mock_tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_merge_already_merged_pr_still_rebases_next_branch_and_reparents_metadata() {
+    /// `st merge` on [merge-a, merge-b] where PR #101 (merge-a) is already
+    /// squash-merged. From merge-b the scope is both PRs, so merge fetches and
+    /// rebases merge-b as the next PR; from merge-a (`from_first_branch`) the
+    /// scope is merge-a only and merge-b is a remaining branch.
+    /// Returns merge-b's tip from before the merge as the second `String`.
+    async fn merge_with_first_pr_already_merged(
+        break_fetch: bool,
+        from_first_branch: bool,
+    ) -> (
+        TestRepo,
+        TempDir,
+        TempDir,
+        MockServer,
+        String,
+        String,
+        Output,
+    ) {
         ensure_crypto_provider();
         let mock_server = MockServer::start().await;
 
@@ -12388,13 +12562,42 @@ mod forge_mock_tests {
 
         // Simulate GitHub squash-merging the first branch before running stax merge.
         squash_merge_branch_on_fake_remote(&remote_root, &branch_a);
+        if break_fetch {
+            // A fetch refspec for a ref the remote does not have makes `git fetch origin` fail.
+            let broken = repo.git(&[
+                "config",
+                "--add",
+                "remote.origin.fetch",
+                "+refs/heads/does-not-exist:refs/remotes/origin/does-not-exist",
+            ]);
+            assert!(broken.status.success(), "{}", TestRepo::stderr(&broken));
+        }
 
-        // Start from the top branch so merge scope is [merge-a, merge-b].
+        if from_first_branch {
+            let checkout = git_with_env(&repo, home.path(), &["checkout", &branch_a]);
+            assert!(checkout.status.success(), "{}", TestRepo::stderr(&checkout));
+        }
+        let tip_before = repo.get_commit_sha(&branch_b);
         let merge_output = run_stax_with_env(
             &repo,
             home.path(),
             &["merge", "--yes", "--no-wait", "--no-delete", "--no-sync"],
         );
+        (
+            repo,
+            home,
+            remote_root,
+            mock_server,
+            branch_b,
+            tip_before,
+            merge_output,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_merge_already_merged_pr_still_rebases_next_branch_and_reparents_metadata() {
+        let (repo, home, _remote_root, _mock_server, branch_b, _tip_before, merge_output) =
+            merge_with_first_pr_already_merged(false, false).await;
         assert!(
             merge_output.status.success(),
             "Merge failed: {}\n{}",
@@ -12447,6 +12650,57 @@ mod forge_mock_tests {
             TestRepo::stdout(&unique_count).trim(),
             "1",
             "Expected descendant branch to keep only novel commits after squash-merge restack"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_merge_stops_instead_of_rebasing_onto_a_stale_trunk_when_fetch_fails() {
+        let (repo, _home, _remote_root, mock_server, branch_b, tip_before, merge_output) =
+            merge_with_first_pr_already_merged(true, false).await;
+
+        let combined = format!(
+            "{}{}",
+            TestRepo::stdout(&merge_output),
+            TestRepo::stderr(&merge_output)
+        );
+        assert!(
+            combined.contains("Fetch failed"),
+            "expected the fetch failure to be reported, got:\n{combined}"
+        );
+        assert_eq!(
+            repo.get_commit_sha(&branch_b),
+            tip_before,
+            "the next branch must not be rebased after a failed fetch"
+        );
+        let requests = mock_server.received_requests().await.unwrap();
+        assert!(
+            find_request_indices(&requests, "PUT", "/repos/test/repo/pulls/102/merge").is_empty(),
+            "the next PR must not be merged after a failed fetch"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_merge_skips_remaining_branch_instead_of_rebasing_it_when_fetch_fails() {
+        // Control: with a working fetch the remaining branch is rebased.
+        let (repo, _home, _remote_root, _mock_server, branch_b, tip_before, merge_output) =
+            merge_with_first_pr_already_merged(false, true).await;
+        assert!(
+            merge_output.status.success(),
+            "{}",
+            TestRepo::stderr(&merge_output)
+        );
+        assert_ne!(
+            repo.get_commit_sha(&branch_b),
+            tip_before,
+            "control run should rebase the remaining branch"
+        );
+
+        let (repo, _home, _remote_root, _mock_server, branch_b, tip_before, _merge_output) =
+            merge_with_first_pr_already_merged(true, true).await;
+        assert_eq!(
+            repo.get_commit_sha(&branch_b),
+            tip_before,
+            "a remaining branch must not be rebased after a failed fetch"
         );
     }
 
@@ -13550,6 +13804,55 @@ mod forge_mock_tests {
         assert!(
             !find_request_indices(&requests, "PUT", "/repos/test/repo/pulls/603/merge").is_empty(),
             "merge --stack must merge the selected tip after waiving failed CI"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_merge_stack_cleanup_keeps_metadata_for_a_branch_it_could_not_delete() {
+        let fixture = setup_three_branch_stack_merge_fixture(
+            StackMergeForge::GitHub,
+            StackMergeScenario::LowerMerged,
+        )
+        .await;
+        // branch_a is checked out in a linked worktree, so `git branch -D` fails for it.
+        let linked = TempDir::new().expect("linked worktree dir");
+        let linked_path = linked.path().join("wt");
+        let add = fixture.repo.git(&[
+            "worktree",
+            "add",
+            linked_path.to_str().unwrap(),
+            &fixture.branch_a,
+        ]);
+        assert!(add.status.success(), "{}", TestRepo::stderr(&add));
+
+        let merge_output = run_stax_with_env(
+            &fixture.repo,
+            fixture.home.path(),
+            &["merge", "--stack", "--yes", "--no-sync"],
+        );
+        assert!(
+            merge_output.status.success(),
+            "merge --stack failed: {}\n{}",
+            TestRepo::stderr(&merge_output),
+            TestRepo::stdout(&merge_output)
+        );
+
+        let has_ref = |name: String| {
+            fixture
+                .repo
+                .git(&["rev-parse", "--verify", "--quiet", &name])
+                .status
+                .success()
+        };
+        assert!(has_ref(format!("refs/heads/{}", fixture.branch_a)));
+        assert!(
+            has_ref(format!("refs/branch-metadata/{}", fixture.branch_a)),
+            "a surviving branch must keep its metadata"
+        );
+        assert!(!has_ref(format!("refs/heads/{}", fixture.branch_b)));
+        assert!(
+            !has_ref(format!("refs/branch-metadata/{}", fixture.branch_b)),
+            "a deleted branch must lose its metadata"
         );
     }
 
@@ -14673,8 +14976,43 @@ exit 1
     }
 
     #[tokio::test]
-    async fn test_merge_when_ready_already_merged_pr_still_rebases_next_branch_and_reparents_metadata()
-     {
+    async fn test_merge_when_ready_stops_instead_of_rebasing_onto_a_stale_trunk_when_fetch_fails() {
+        let (repo, _home, _remote_root, mock_server, branch_b, tip_before, merge_output) =
+            merge_when_ready_with_first_pr_already_merged(true).await;
+        let combined = format!(
+            "{}{}",
+            TestRepo::stdout(&merge_output),
+            TestRepo::stderr(&merge_output)
+        );
+        assert!(
+            combined.contains("Fetch failed"),
+            "expected the fetch failure to be reported, got:\n{combined}"
+        );
+        assert_eq!(
+            repo.get_commit_sha(&branch_b),
+            tip_before,
+            "the next branch must not be rebased after a failed fetch"
+        );
+        let requests = mock_server.received_requests().await.unwrap();
+        assert!(
+            find_request_indices(&requests, "PUT", "/repos/test/repo/pulls/202/merge").is_empty(),
+            "the next PR must not be merged after a failed fetch"
+        );
+    }
+
+    /// `st merge --when-ready` on [mwr-a, mwr-b] where mwr-a's PR is already
+    /// squash-merged. Returns mwr-b's tip from before the merge.
+    async fn merge_when_ready_with_first_pr_already_merged(
+        break_fetch: bool,
+    ) -> (
+        TestRepo,
+        TempDir,
+        TempDir,
+        MockServer,
+        String,
+        String,
+        Output,
+    ) {
         ensure_crypto_provider();
         let mock_server = MockServer::start().await;
         let home = super::test_tempdir();
@@ -14809,20 +15147,45 @@ exit 1
         mount_github_merge_status(&mock_server, 201, "CLOSED", "APPROVED").await;
         mount_github_review_status(&mock_server, 202, "APPROVED").await;
 
-        let merge_output = run_stax_with_env(
-            &repo,
-            home.path(),
-            &[
-                "merge",
-                "--when-ready",
-                "--yes",
-                "--no-delete",
-                "--timeout",
-                "1",
-                "--interval",
-                "1",
-            ],
-        );
+        let mut args = vec![
+            "merge",
+            "--when-ready",
+            "--yes",
+            "--no-delete",
+            "--timeout",
+            "1",
+            "--interval",
+            "1",
+        ];
+        if break_fetch {
+            // A fetch refspec for a ref the remote does not have makes `git fetch origin` fail.
+            let broken = repo.git(&[
+                "config",
+                "--add",
+                "remote.origin.fetch",
+                "+refs/heads/does-not-exist:refs/remotes/origin/does-not-exist",
+            ]);
+            assert!(broken.status.success(), "{}", TestRepo::stderr(&broken));
+            args.push("--no-sync");
+        }
+        let tip_before = repo.get_commit_sha(&branch_b);
+        let merge_output = run_stax_with_env(&repo, home.path(), &args);
+        (
+            repo,
+            home,
+            remote_root,
+            mock_server,
+            branch_b,
+            tip_before,
+            merge_output,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_merge_when_ready_already_merged_pr_still_rebases_next_branch_and_reparents_metadata()
+     {
+        let (repo, home, _remote_root, _mock_server, branch_b, _tip_before, merge_output) =
+            merge_when_ready_with_first_pr_already_merged(false).await;
         assert!(
             merge_output.status.success(),
             "Merge-when-ready failed: {}\n{}",
@@ -15660,6 +16023,85 @@ exit 1
             })
             .count();
         assert_eq!(polls_after_enqueue, 2, "expected two queue status polls");
+    }
+
+    #[tokio::test]
+    async fn test_merge_queue_aborts_after_three_failed_status_polls() {
+        ensure_crypto_provider();
+        let mock_server = MockServer::start().await;
+        let pr_number = 773;
+        let (home, repo, _remote_root, branch) =
+            setup_single_pr_merge_queue(&mock_server, "queue-poll-errors", pr_number).await;
+
+        // The two pre-enqueue lookups succeed; every status poll after that is rejected.
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/test/repo/pulls/{}", pr_number)))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(github_pull_fixture(
+                    pr_number,
+                    &branch,
+                    "main",
+                    "queue-sha",
+                )),
+            )
+            .with_priority(1)
+            .up_to_n_times(2)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/test/repo/pulls/{}", pr_number)))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "message": "Bad credentials"
+            })))
+            .with_priority(2)
+            .mount(&mock_server)
+            .await;
+
+        let output = run_stax_with_token_env_and_extra_env(
+            &repo,
+            home.path(),
+            "STAX_GITHUB_TOKEN",
+            &[("STAX_TEST_MILLIS_PER_SECOND", "50")],
+            &[
+                "merge",
+                "--queue",
+                "--yes",
+                "--timeout",
+                "1",
+                "--interval",
+                "5",
+                "--no-sync",
+            ],
+        );
+
+        assert!(!output.status.success(), "{}", TestRepo::stdout(&output));
+        assert!(
+            TestRepo::stderr(&output).contains("3 polls failed in a row"),
+            "got: {}",
+            TestRepo::stderr(&output)
+        );
+
+        let requests = mock_server.received_requests().await.unwrap();
+        let enqueue_index = requests
+            .iter()
+            .position(|request| {
+                request.method.as_str() == "POST"
+                    && request.url.path() == "/graphql"
+                    && String::from_utf8_lossy(&request.body).contains("enqueuePullRequest")
+            })
+            .expect("missing enqueue mutation");
+        let polls_after_enqueue = requests
+            .iter()
+            .skip(enqueue_index + 1)
+            .filter(|request| {
+                request.method.as_str() == "GET"
+                    && request.url.path() == format!("/repos/test/repo/pulls/{}", pr_number)
+            })
+            .count();
+        assert_eq!(
+            polls_after_enqueue, 3,
+            "expected exactly three status polls"
+        );
     }
 
     #[tokio::test]

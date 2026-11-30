@@ -468,14 +468,10 @@ pub fn find_current_worktree(repo: &GitRepo) -> Result<WorktreeInfo> {
 }
 
 pub fn worktree_matches(worktree: &WorktreeInfo, name: &str) -> bool {
-    let target_path = Path::new(name);
-    let path_match = if target_path.is_absolute() {
-        std::fs::canonicalize(target_path)
-            .map(|path| path == worktree.path)
-            .unwrap_or(false)
-    } else {
-        false
-    };
+    // canonicalize resolves relative paths too (`st wt rm ./feature`).
+    let path_match = std::fs::canonicalize(name)
+        .map(|path| path == worktree.path)
+        .unwrap_or(false);
 
     path_match
         || worktree.name == name
