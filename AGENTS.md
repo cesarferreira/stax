@@ -37,7 +37,7 @@ make test                      # full suite
 - Use the Make lint targets, not ad hoc `cargo clippy`, so flags match CI.
 - `make test` is the only way to run the full suite. The suite spawns `git` + `stax` subprocesses per test; a bare `cargo test` is slow, flaky, and exhausts file handles. `make test` uses the `test-container` Cargo profile and sanitized env (`STAX_DISABLE_UPDATE_CHECK`, `RUST_MIN_STACK`, capped `NEXTEST_TEST_THREADS`), matching CI.
 - macOS: `make test` routes through Docker (native macOS is slow and sensitive to endpoint-security tooling). If the Docker daemon is down, ask the user to start Docker Desktop; `make test-native` is not a fallback.
-- Linux: `make test` runs natively and the native filesystem is the fast path. `make test-docker` exists only to reproduce CI's container.
+- Linux: `make test` runs natively and the native filesystem is the fast path. `make test-docker` exists only to reproduce CI's container. Inside tmux, unset `TMUX` and `TMUX_PANE` first; worktree lane tests inherit them.
 - PTY tests (`test_sync_interactive_*`) timing out natively on Linux have two known causes, check in order: (1) a test helper without a temp `HOME` reads `~/.config/stax/config.toml`, where e.g. `[sync] confirm_delete = false` changes the prompt flow so the input script waits forever; (2) a non-system `script` ahead of `/usr/bin/script` (`which -a script`, fix `PATH`).
 
 ## Rules that aren't obvious from the code
@@ -48,6 +48,7 @@ make test                      # full suite
 - Send progress and prompts to stderr so `--json` and piped stdout stay clean.
 - Interactive pickers and TUIs: gate on `stdin` + `stderr`/`stdout` being terminals and fall back to non-interactive output; style prompt text against the stream it renders on; keep `st co` and `st ls` visually aligned (same tree/colors, both renderers updated together); check layouts at ~80 columns.
 - TUI actions that shell back into `stax` must leave the alternate screen and drop live app/repo state before spawning the child.
+- Branch cleanup computes the confirmed deletion set before reparenting descendants or retargeting PR bases. Once the user confirms "remove anyway" or passes `--force`, the final `git worktree remove` is forced too.
 - Drop live libgit2 handles before spawning `git checkout`/`git worktree remove`; reopen from a saved repo path, not `Repository::discover(".")`, since the current worktree directory may be gone. Branch cleanup verifies refs with `git show-ref` and deletes with `git branch -D`, and names the owning worktree plus recovery commands when a linked worktree blocks a destructive action.
 - Shared bash/zsh shell snippets: clear conflicting aliases (`stax`, `st`, `sw`) first, use `whence -p` (zsh) / `type -P` (bash) for the real binary, and avoid zsh-special locals like `path`. Only `wt go/create`, `lane`, and removing the current worktree need shell-side handling; everything else goes straight to the binary.
 - Forge clients set explicit connect/read/write timeouts; duplicate-PR responses for the same head are idempotent (look up the existing PR and continue).
@@ -55,7 +56,8 @@ make test                      # full suite
 ## Tests
 
 - Cover the happy path, the error path, and edge cases. Prefer integration tests that run the real `stax` binary in a temp repo; a new command or flag needs at least one.
-- Tests must be hermetic: no GitHub tokens, no user `STAX_*` env, null `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM`. Configure the child command instead of calling `env::set_var`/`remove_var` (lint enforces this).
+- Tests must be hermetic: no GitHub tokens, no user `STAX_*` env, null `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM`. Configure the child command instead of calling `env::set_var`/`remove_var` (lint enforces this). Helpers that spawn stax (including PTY/`script` wrappers) point `HOME` at a temp dir and drop `XDG_CONFIG_HOME`/`GH_CONFIG_DIR`; prefer a temp `HOME` over `STAX_CONFIG_DIR`, which disables the repo `stax.toml` overlay.
+- Tests that must run outside any Git repo need temp dirs outside the workspace; `git discover` walks up into the repo.
 
 ## Documentation Policy
 
