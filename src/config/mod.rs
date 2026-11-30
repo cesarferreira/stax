@@ -1059,14 +1059,25 @@ impl Config {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&path, token)?;
-
-        // Set restrictive permissions on Unix
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            fs::set_permissions(&path, perms)?;
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)?;
+            // Tighten permissions if the file already existed with looser mode.
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            file.write_all(token.as_bytes())?;
+        }
+
+        #[cfg(not(unix))]
+        {
+            fs::write(&path, token)?;
         }
 
         Ok(())
