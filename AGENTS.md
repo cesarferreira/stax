@@ -46,8 +46,15 @@ make test                      # full suite
 - When merging stacks, rebase and retarget children before deleting the base branch, or GitHub auto-closes their PRs.
 - Walk the branch graph iteratively with cycle detection. Metadata can be corrupted, so never recurse over it.
 - Send progress and prompts to stderr so `--json` and piped stdout stay clean.
-- Interactive pickers and TUIs: gate on `stdin` + `stderr`/`stdout` being terminals and fall back to non-interactive output; style prompt text against the stream it renders on; keep `st co` and `st ls` visually aligned (same tree/colors, both renderers updated together); check layouts at ~80 columns.
+- Interactive pickers and TUIs: gate on `stdin` + `stderr`/`stdout` being terminals and preflight the input backend before entering the alternate screen (`isatty` alone is not enough), falling back to non-interactive output; style prompt text against the stream it renders on; keep `st co` and `st ls` visually aligned (same tree/colors, both renderers updated together); check layouts at ~80 columns.
+- `dialoguer::FuzzySelect` items stay plain and let the picker own highlighting; clear and position the cursor before invoking a dialog so navigation doesn't scroll the terminal.
+- TUI startup paints from cheap repo data first and defers per-item Git/tmux inspection; background loaders mark an item `loading` only once its worker starts, not when queued.
 - TUI actions that shell back into `stax` must leave the alternate screen and drop live app/repo state before spawning the child.
+- Read-only commands (`ls`, `ll`, `log`) read from libgit2 and batch or parallelize anything else; no broad `git` subprocess scans. Sync metadata refresh scales with local tracked branches (look up known PR numbers), never lists every open PR.
+- Completion footers print after all foreground work; a best-effort refresh that can block shows as a timed progress step.
+- Amend-style commands (`modify`, `create -m`) detect zero-ahead tracked branches and create a first branch-local commit instead of rewriting the inherited parent commit.
+- Route to worktrees by path or checked-out branch, never by display basename (two worktrees can share one).
+- Stack-link comments/bodies render each PR's own chain, not a trunk-wide `current_stack`. `Stack::load` derives child lists from normalized records only; adding synthetic edges duplicates nodes in status/log.
 - Branch cleanup computes the confirmed deletion set before reparenting descendants or retargeting PR bases. Once the user confirms "remove anyway" or passes `--force`, the final `git worktree remove` is forced too.
 - Drop live libgit2 handles before spawning `git checkout`/`git worktree remove`; reopen from a saved repo path, not `Repository::discover(".")`, since the current worktree directory may be gone. Branch cleanup verifies refs with `git show-ref` and deletes with `git branch -D`, and names the owning worktree plus recovery commands when a linked worktree blocks a destructive action.
 - Shared bash/zsh shell snippets: clear conflicting aliases (`stax`, `st`, `sw`) first, use `whence -p` (zsh) / `type -P` (bash) for the real binary, and avoid zsh-special locals like `path`. Only `wt go/create`, `lane`, and removing the current worktree need shell-side handling; everything else goes straight to the binary.
