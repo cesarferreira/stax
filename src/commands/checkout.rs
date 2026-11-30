@@ -790,55 +790,67 @@ fn collect_display_branches_with_nesting(
     result: &mut Vec<DisplayBranch>,
     max_column: &mut usize,
 ) -> Result<()> {
+    struct Frame {
+        branch: String,
+        column: usize,
+        expanded: bool,
+    }
+
     let mut active = HashSet::new();
     let mut seen = HashSet::new();
-    collect_recursive(
-        stack,
-        branch,
-        base_column,
-        result,
-        max_column,
-        &mut active,
-        &mut seen,
-    )
-}
+    let mut frames = vec![Frame {
+        branch: branch.to_string(),
+        column: base_column,
+        expanded: false,
+    }];
 
-fn collect_recursive(
-    stack: &Stack,
-    branch: &str,
-    column: usize,
-    result: &mut Vec<DisplayBranch>,
-    max_column: &mut usize,
-    active: &mut HashSet<String>,
-    seen: &mut HashSet<String>,
-) -> Result<()> {
-    if active.contains(branch) {
-        anyhow::bail!("Cycle detected in stack metadata at branch '{}'", branch);
-    }
-    if seen.contains(branch) {
-        return Ok(());
-    }
+    while let Some(frame) = frames.pop() {
+        if frame.expanded {
+            active.remove(&frame.branch);
+            result.push(DisplayBranch {
+                name: frame.branch,
+                column: frame.column,
+            });
+            continue;
+        }
 
-    active.insert(branch.to_string());
-    seen.insert(branch.to_string());
-    *max_column = (*max_column).max(column);
+        if active.contains(&frame.branch) {
+            anyhow::bail!(
+                "Cycle detected in stack metadata at branch '{}'",
+                frame.branch
+            );
+        }
+        if seen.contains(&frame.branch) {
+            continue;
+        }
 
-    if let Some(info) = stack.branches.get(branch) {
-        let mut children: Vec<&String> = info.children.iter().collect();
+        active.insert(frame.branch.clone());
+        seen.insert(frame.branch.clone());
+        *max_column = (*max_column).max(frame.column);
 
-        if !children.is_empty() {
-            children.sort();
-            for (i, child) in children.iter().enumerate() {
-                collect_recursive(stack, child, column + i, result, max_column, active, seen)?;
+        let branch_name = frame.branch;
+        let column = frame.column;
+        frames.push(Frame {
+            branch: branch_name.clone(),
+            column,
+            expanded: true,
+        });
+
+        if let Some(info) = stack.branches.get(&branch_name) {
+            let mut children: Vec<&String> = info.children.iter().collect();
+            if !children.is_empty() {
+                children.sort();
+                for (i, child) in children.into_iter().enumerate().rev() {
+                    frames.push(Frame {
+                        branch: child.clone(),
+                        column: column + i,
+                        expanded: false,
+                    });
+                }
             }
         }
     }
 
-    active.remove(branch);
-    result.push(DisplayBranch {
-        name: branch.to_string(),
-        column,
-    });
     Ok(())
 }
 
