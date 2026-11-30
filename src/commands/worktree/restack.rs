@@ -1,4 +1,4 @@
-use crate::engine::BranchMetadata;
+use crate::engine::{BranchMetadata, Stack};
 use crate::git::GitRepo;
 use anyhow::{Context, Result};
 use colored::Colorize;
@@ -36,6 +36,7 @@ pub fn run() -> Result<()> {
     );
 
     let stax_bin = std::env::current_exe().unwrap_or_else(|_| "stax".into());
+    let mut stack = Stack::load(&repo).ok();
     let mut ok = 0usize;
     let mut failed = 0usize;
 
@@ -45,6 +46,20 @@ pub fn run() -> Result<()> {
             .clone()
             .unwrap_or_else(|| "(detached)".to_string());
         print!("  {} ({}) ... ", worktree.name.cyan(), branch.dimmed());
+
+        let stack_needs_restack = stack
+            .as_ref()
+            .map(|s| {
+                s.current_stack(&branch)
+                    .iter()
+                    .any(|b| s.branches.get(b).is_some_and(|info| info.needs_restack))
+            })
+            .unwrap_or(true);
+        if !stack_needs_restack {
+            println!("{}", "up to date".dimmed());
+            ok += 1;
+            continue;
+        }
 
         let output = Command::new(&stax_bin)
             .args(["restack", "--all", "--quiet", "--yes"])
@@ -56,6 +71,7 @@ pub fn run() -> Result<()> {
             Ok(output) if output.status.success() => {
                 println!("{}", "ok".green());
                 ok += 1;
+                stack = Stack::load(&repo).ok();
             }
             Ok(output) => {
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
