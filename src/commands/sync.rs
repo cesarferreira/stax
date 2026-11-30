@@ -1529,6 +1529,11 @@ impl SyncContext {
         if local_still_exists {
             return false;
         }
+        // The branch is gone, so its remembered pushed tip has no further use.
+        let _ = Command::new("git")
+            .args(["update-ref", "-d", &last_remote_tip_ref(branch)])
+            .current_dir(&self.workdir)
+            .output();
         match crate::git::refs::delete_metadata(repo.inner(), branch) {
             Ok(()) => true,
             Err(e) => {
@@ -3915,10 +3920,15 @@ fn prune_stale_remote_tracking_refs(
         } else {
             vec!["update-ref", "-d", saved_tip.as_str()]
         };
-        let _ = Command::new("git")
+        let saved = Command::new("git")
             .args(&save_args)
             .current_dir(workdir)
-            .output();
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !saved {
+            // Keep the tracking ref rather than forget what was pushed.
+            continue;
+        }
         let _ = Command::new("git")
             .args(["update-ref", "-d", &refname])
             .current_dir(workdir)
