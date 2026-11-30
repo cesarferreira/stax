@@ -163,17 +163,33 @@ pub fn run(
         })
         .collect();
 
+    let ahead_behind_jobs: Vec<(usize, (String, String))> = ordered_branches
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, name)| {
+            let parent = stack.branches.get(name)?.parent.clone()?;
+            Some((idx, (parent, name.clone())))
+        })
+        .collect();
+    let ahead_behind_pairs: Vec<(String, String)> = ahead_behind_jobs
+        .iter()
+        .map(|(_, pair)| pair.clone())
+        .collect();
+    let ahead_behind_results = repo.commits_ahead_behind_many(&ahead_behind_pairs);
+    let mut ahead_behind_by_idx = vec![(0usize, 0usize); ordered_branches.len()];
+    for ((idx, _), res) in ahead_behind_jobs.into_iter().zip(ahead_behind_results) {
+        if let Ok(counts) = res {
+            ahead_behind_by_idx[idx] = counts;
+        }
+    }
+
     let mut branch_logs: Vec<BranchLogJson> = Vec::new();
     let mut branch_log_map: HashMap<String, BranchLogJson> = HashMap::new();
 
-    for name in &ordered_branches {
+    for (idx, name) in ordered_branches.iter().enumerate() {
         let info = stack.branches.get(name);
         let parent = info.and_then(|b| b.parent.clone());
-        let (ahead, behind) = parent
-            .as_deref()
-            .and_then(|p| repo.commits_ahead_behind(p, name).ok())
-            .unwrap_or((0, 0));
-
+        let (ahead, behind) = ahead_behind_by_idx[idx];
         let pr_state = info
             .and_then(|b| b.pr_state.clone())
             .filter(|s| !s.trim().is_empty());
