@@ -2,6 +2,15 @@
 
 stax: Rust CLI for stacked Git branches and PRs. Branch metadata lives in git refs (`refs/branch-metadata/<branch>`, trunk in `refs/stax/trunk`), compatible with freephite. Everything else is discoverable from `src/`; this file only covers what isn't.
 
+## Layout
+
+- `src/application/` — presentation-neutral use cases: no `println!`, stdin/stdout, `commands/`, `tui/`, or UI crates (`dialoguer`, `ratatui`, `console`). `make lint` enforces it. UI lives in `commands/` or `tui/`.
+- `src/engine/`, `src/ops/`, `src/git/repo.rs` — core graph, operations, and git access. Changes here take the full local gate (below).
+- `src/cli/mod.rs` — command dispatch. Commands that must work outside a repo (`setup`, `auth`, `config`, `doctor`, `web`) are dispatched before `ensure_initialized()`; add new repo-less commands there, or they trigger `init`.
+- `src/commands/stack_palette.rs` — the only stack color source; no per-command palettes.
+- `src/config/default_config.toml` — every config option needs an entry.
+- `tests/all_tests.rs` — the single integration test binary (`autotests = false`). Register a new `tests/<name>_tests.rs` with `#[path = "<name>_tests.rs"] mod <name>_tests;` and import helpers with `use crate::common;`. Scope runs by module path (`cargo nextest run <name>_tests::`); `cargo test --test <name>` does not exist.
+
 ## Workflow
 
 - Work in a dedicated stax worktree per task, on a branch stacked on its real parent.
@@ -9,81 +18,60 @@ stax: Rust CLI for stacked Git branches and PRs. Branch metadata lives in git re
 - Submit only the current branch with `stax branch submit`. Plain `stax submit` submits the whole stack.
 - Merging to main and marking a draft ready for review need explicit user approval.
 
-## Commands
+## Verification
 
 ```bash
-cargo nextest run <filter>   # scoped tests; a module prefix works, e.g. status_tests::
-make lint-fast               # fmt check + clippy; run while iterating
-make lint                    # full lint gate
-make test                    # full suite; see rules below
+cargo nextest run <module>::   # scoped tests, e.g. status_tests::
+make lint-fast                 # fmt + clippy on lib/bin targets; use while iterating
+make lint                      # full lint gate
+make test                      # full suite
 ```
 
-- Never run the full suite with `cargo test` (process-heavy, exhausts file handles). Use `make test`.
-- Use `make lint-fast` and focused nextest runs for the scoped draft gate; use `make lint` and `make test` for the full local gate.
-- On macOS `make test` needs Docker. If the daemon is down, ask the user to start it instead of falling back to `make test-native`.
+| Gate | When | Commands |
+|------|------|----------|
+| Draft PR (default) | every change | `cargo check`, `make lint-fast`, `git diff --check`, focused `cargo nextest run <pattern>` for the changed behavior |
+| Full local | change touches `engine/`, `git/repo.rs`, or `ops/` | `make lint` and `make test` locally before opening the draft |
+| Full | before a draft is promoted to ready or merged | CI runs `make lint` and `make test`; if CI is unavailable, run both locally on the exact PR head |
+
+- The PR description states which gate produced the evidence: scoped draft gate, full local gate, or CI.
 - Use the Make lint targets, not ad hoc `cargo clippy`, so flags match CI.
-- State in the PR description whether evidence is a scoped run, a full local run, or CI.
-
-## Verification Tiers
-
-- **Draft PR gate (default):** run `cargo check`, `make lint-fast`, `git diff --check`, and focused `cargo nextest run <pattern>` coverage for the changed behavior. Local `make lint` and `make test` are not required to open a draft PR.
-- **Full gate:** CI must run `make lint` and `make test` before a draft is promoted to ready-for-review or merged. If CI is unavailable, run both commands locally on the exact PR head.
-- **Full local gate:** run `make lint` and `make test` locally before opening the draft only when the change touches `engine/`, `git/repo.rs`, or `ops/`. Every other change uses the scoped draft gate locally and relies on CI for the full suite.
-- PR descriptions and verification artifacts must say whether evidence came from the scoped draft gate, the full local gate, or CI.
-
-## Test Command Policy
-
-- **AI agents:** when full-suite validation is required, always run `make test`. On macOS this routes through Docker, which is the only sane way to run the entire integration suite — `cargo test` natively will be slow, flaky, and may exhaust file handles. Do not run a full suite for every localized draft by default; follow the verification tiers above.
-- **Start Docker before running `make test`.** On macOS the Docker daemon is not always running; if `make test` fails because the Docker API is unavailable, ask the user to launch Docker Desktop instead of falling back to `make test-native`.
-- Do not run the full suite via `cargo test` in this repo.
-- For full-suite validation, always use `make test`.
-- On macOS, `make test` intentionally routes to the Docker fast path.
-- **On Linux, do not use Docker for tests.** `make test` already runs the suite natively via `make test-local-fast`, and the native Linux filesystem is the fast one. Use `make test-docker` on Linux only to reproduce CI's container environment.
-- If the interactive PTY tests (`test_sync_interactive_*`) time out natively on Linux, check two causes in order. First, leaked user config: a PTY or stax test helper that does not give the child a temp `HOME` reads `~/.config/stax/config.toml`, and settings such as `[sync] confirm_delete = false` change the prompt flow so the input script waits forever. Check any new helper for this. Second, a non-system `script` (for example linuxbrew's) ahead of `/usr/bin/script`: run `which -a script` and fix `PATH`. Do not switch to Docker.
-- Use native paths only when explicitly needed:
-  - `make test-native` (guarded nextest path; validates the file-descriptor limit)
-  - `make test-local-ramdisk`
-  - `make test-local-fast`
-- Targeted runs via `cargo nextest run <pattern>` are required for the scoped draft gate and encouraged for tight feedback loops. Switch to `make test` when the full local gate applies.
-- Full test runs (`make test`, including native Linux fallback, plus `make test-docker` / `make test-container`) use the `test-container` Cargo profile (no debuginfo) and shared env (`STAX_DISABLE_UPDATE_CHECK`, `RUST_MIN_STACK`, capped/sanitized `NEXTEST_TEST_THREADS`). Container runs also use the pre-baked `stax-test` image (`make test-image`) and mold linker. CI uses the same `test-container` profile and mold on `ubuntu-latest`. For tight iteration, prefer `cargo nextest run --lib --bins` or a module filter.
-- All integration tests compile into a **single** binary (`tests/all_tests.rs`, with `autotests = false` in `Cargo.toml`) so cargo links one test binary instead of ~50 — this is what keeps test builds fast. Because of this, there is only one `[[test]]` target named `all_tests`: `cargo test --test status_tests` no longer works. To scope a run, filter by module path, e.g. `cargo nextest run status_tests::`. When adding a new `tests/*_tests.rs` file, register it with a `#[path = "..."] mod ...;` entry in `tests/all_tests.rs`.
-
-## Why
-
-- This suite is process/filesystem heavy (`git` + `stax` subprocesses), and Linux Docker is dramatically faster and more stable than native macOS for full runs.
-- Native macOS performance remains sensitive to endpoint-security tooling; do not assume a warm native timing will match Docker.
-
-## Lint Command Policy
-
-- During implementation, use `make lint-fast` for formatting plus Clippy on library and binary targets.
-- Before opening a draft PR, `make lint-fast` is sufficient when the scoped draft gate applies. Run `make lint` for the full local gate.
-- Use these Make targets instead of ad hoc `cargo clippy` commands so local and CI lint flags stay aligned.
+- `make test` is the only way to run the full suite. The suite spawns `git` + `stax` subprocesses per test; a bare `cargo test` is slow, flaky, and exhausts file handles. `make test` uses the `test-container` Cargo profile and sanitized env (`STAX_DISABLE_UPDATE_CHECK`, `RUST_MIN_STACK`, capped `NEXTEST_TEST_THREADS`), matching CI.
+- macOS: `make test` routes through Docker (native macOS is slow and sensitive to endpoint-security tooling). If the Docker daemon is down, ask the user to start Docker Desktop; `make test-native` is not a fallback.
+- Linux: `make test` runs natively and the native filesystem is the fast path. `make test-docker` exists only to reproduce CI's container. Inside tmux, unset `TMUX` and `TMUX_PANE` first; worktree lane tests inherit them.
+- PTY tests (`test_sync_interactive_*`) timing out natively on Linux have two known causes, check in order: (1) a test helper without a temp `HOME` reads `~/.config/stax/config.toml`, where e.g. `[sync] confirm_delete = false` changes the prompt flow so the input script waits forever; (2) a non-system `script` ahead of `/usr/bin/script` (`which -a script`, fix `PATH`).
 
 ## Rules that aren't obvious from the code
 
-- `src/application/` is presentation-neutral: no `println!`, stdin/stdout, `commands/`, `tui/`, or UI crates (`dialoguer`, `ratatui`, `console`). `make lint` enforces it. Put UI in `commands/` or `tui/`.
-- Commands that must work outside a repo (`setup`, `auth`, `config`, `doctor`, `web`) are dispatched before `ensure_initialized()` in `src/cli/mod.rs`. Add new repo-less commands there, or they trigger `init`.
 - Rebasing descendants (`restack`, `merge`, `sync --restack`) must preserve `parent_branch_revision` and use `git rebase --onto <new> <old>`. A plain `git rebase <trunk>` replays squash-merged history.
 - When merging stacks, rebase and retarget children before deleting the base branch, or GitHub auto-closes their PRs.
 - Walk the branch graph iteratively with cycle detection. Metadata can be corrupted, so never recurse over it.
-- Stack colors come from `src/commands/stack_palette.rs`; don't add per-command palettes.
 - Send progress and prompts to stderr so `--json` and piped stdout stay clean.
-- A new config option needs an entry in `src/config/default_config.toml`.
-
-`learnings.md` has more lessons on TUI/picker rendering, shell integration, worktree removal, and CI timing. Read the relevant part before touching those areas.
+- Interactive pickers and TUIs: gate on `stdin` + `stderr`/`stdout` being terminals and preflight the input backend before entering the alternate screen (`isatty` alone is not enough), falling back to non-interactive output; style prompt text against the stream it renders on; keep `st co` and `st ls` visually aligned (same tree/colors, both renderers updated together); check layouts at ~80 columns.
+- `dialoguer::FuzzySelect` items stay plain and let the picker own highlighting; clear and position the cursor before invoking a dialog so navigation doesn't scroll the terminal.
+- TUI startup paints from cheap repo data first and defers per-item Git/tmux inspection; background loaders mark an item `loading` only once its worker starts, not when queued.
+- TUI actions that shell back into `stax` must leave the alternate screen and drop live app/repo state before spawning the child.
+- Read-only commands (`ls`, `ll`, `log`) read from libgit2 and batch or parallelize anything else; no broad `git` subprocess scans. Sync metadata refresh scales with local tracked branches (look up known PR numbers), never lists every open PR.
+- Completion footers print after all foreground work; a best-effort refresh that can block shows as a timed progress step.
+- Amend-style commands (`modify`, `create -m`) detect zero-ahead tracked branches and create a first branch-local commit instead of rewriting the inherited parent commit.
+- Route to worktrees by path or checked-out branch, never by display basename (two worktrees can share one).
+- Stack-link comments/bodies render each PR's own chain, not a trunk-wide `current_stack`. `Stack::load` derives child lists from normalized records only; adding synthetic edges duplicates nodes in status/log.
+- Branch cleanup computes the confirmed deletion set before reparenting descendants or retargeting PR bases. Once the user confirms "remove anyway" or passes `--force`, the final `git worktree remove` is forced too.
+- Drop live libgit2 handles before spawning `git checkout`/`git worktree remove`; reopen from a saved repo path, not `Repository::discover(".")`, since the current worktree directory may be gone. Branch cleanup verifies refs with `git show-ref` and deletes with `git branch -D`, and names the owning worktree plus recovery commands when a linked worktree blocks a destructive action.
+- Shared bash/zsh shell snippets: clear conflicting aliases (`stax`, `st`, `sw`) first, use `whence -p` (zsh) / `type -P` (bash) for the real binary, and avoid zsh-special locals like `path`. Only `wt go/create`, `lane`, and removing the current worktree need shell-side handling; everything else goes straight to the binary.
+- Forge clients set explicit connect/read/write timeouts; duplicate-PR responses for the same head are idempotent (look up the existing PR and continue).
 
 ## Tests
 
 - Cover the happy path, the error path, and edge cases. Prefer integration tests that run the real `stax` binary in a temp repo; a new command or flag needs at least one.
-- All integration tests compile into ONE binary, `tests/all_tests.rs`. Register a new `tests/<name>_tests.rs` there with `#[path = "<name>_tests.rs"] mod <name>_tests;` and import helpers with `use crate::common;`. `cargo test --test <name>` won't work; filter by module path.
-- Tests must be hermetic: no GitHub tokens, no user `STAX_*` env, null `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM`. Never call `env::set_var`/`remove_var`; configure the child command (lint enforces this).
+- Tests must be hermetic: no GitHub tokens, no user `STAX_*` env, null `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM`. Configure the child command instead of calling `env::set_var`/`remove_var` (lint enforces this). Helpers that spawn stax (including PTY/`script` wrappers) point `HOME` at a temp dir and drop `XDG_CONFIG_HOME`/`GH_CONFIG_DIR`; prefer a temp `HOME` over `STAX_CONFIG_DIR`, which disables the repo `stax.toml` overlay.
+- Tests that must run outside any Git repo need temp dirs outside the workspace; `git discover` walks up into the repo.
 
 ## Documentation Policy
 
-When a change touches user-visible behaviour — new commands, changed flags, renamed concepts, removed features, or updated defaults — the following must also be updated in the same PR:
+When a change touches user-visible behaviour — new commands, changed flags, renamed concepts, removed features, or updated defaults — update in the same PR:
 
 - **`README.md`** — if the change affects the quick-start, core commands table, key capabilities, or any section a first-time user would read.
-- **`docs/`** — the relevant page(s) under `docs/commands/`, `docs/workflows/`, `docs/configuration/`, etc.; keep one canonical page per command.
-- **`skills.md`** — the command map, high-value flags, workflow examples, best practices, or tips that reference the changed behaviour. This file is consumed by AI coding agents, so stale entries actively cause failures.
+- **`docs/`** — the relevant page(s) under `docs/commands/`, `docs/workflows/`, `docs/configuration/`, etc.; one canonical page per command.
+- **`skills.md`** — the command map, high-value flags, workflow examples, best practices, or tips that reference the changed behaviour. AI coding agents consume this file, so stale entries actively cause failures.
 
-If none of these files need updating, leave a one-line note in the PR description explaining why. Check flags against `stax --help`.
+If none need updating, leave a one-line note in the PR description explaining why. Check flags against `stax --help`.
