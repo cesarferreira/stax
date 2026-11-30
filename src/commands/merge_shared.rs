@@ -610,6 +610,58 @@ pub(crate) fn print_header_error(title: &str) {
     println!("╰{}╯", "─".repeat(width));
 }
 
+/// Delete merged local/remote branches and remove tracking metadata only when
+/// the local branch was actually deleted (preserving metadata when a branch is
+/// still checked out in another worktree).
+pub(crate) fn cleanup_merged_branches<'a>(
+    repo: &GitRepo,
+    remote_name: &str,
+    merged_branches: impl IntoIterator<Item = &'a str>,
+    quiet: bool,
+) -> Result<()> {
+    let workdir = repo.workdir()?;
+    for branch in merged_branches {
+        let local_deleted = Command::new("git")
+            .args(["branch", "-D", branch])
+            .current_dir(workdir)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+
+        let remote_deleted = Command::new("git")
+            .args(["push", remote_name, "--delete", branch])
+            .current_dir(workdir)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+
+        if local_deleted {
+            let _ = crate::git::refs::delete_metadata(repo.inner(), branch);
+        }
+
+        if !quiet {
+            if local_deleted && remote_deleted {
+                println!("  {} {} deleted", "✓".green(), branch.dimmed());
+            } else if local_deleted {
+                println!("  {} {} deleted (local only)", "✓".green(), branch.dimmed());
+            } else if remote_deleted {
+                println!(
+                    "  {} {} kept locally (checked out in another worktree); remote deleted, tracking metadata preserved",
+                    "warning:".yellow(),
+                    branch.dimmed()
+                );
+            } else {
+                println!(
+                    "  {} {} kept locally (checked out in another worktree); tracking metadata preserved",
+                    "warning:".yellow(),
+                    branch.dimmed()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

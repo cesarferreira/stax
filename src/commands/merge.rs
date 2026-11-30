@@ -429,34 +429,12 @@ pub fn run(
 
     // Cleanup merged branches
     if !no_delete && !merged_prs.is_empty() {
-        for (branch, _pr) in &merged_prs {
-            // Delete local branch
-            let local_deleted = Command::new("git")
-                .args(["branch", "-D", branch])
-                .current_dir(repo.workdir()?)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-
-            // Delete remote branch
-            let remote_deleted = Command::new("git")
-                .args(["push", &remote_info.name, "--delete", branch])
-                .current_dir(repo.workdir()?)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-
-            // Delete metadata
-            let _ = crate::git::refs::delete_metadata(repo.inner(), branch);
-
-            if !quiet {
-                if local_deleted && remote_deleted {
-                    println!("  {} {} deleted", "✓".green(), branch.dimmed());
-                } else if local_deleted {
-                    println!("  {} {} deleted (local only)", "✓".green(), branch.dimmed());
-                }
-            }
-        }
+        crate::commands::merge_shared::cleanup_merged_branches(
+            &repo,
+            &remote_info.name,
+            merged_prs.iter().map(|(branch, _)| branch.as_str()),
+            quiet,
+        )?;
 
         let checkout_after_cleanup = if scope.downstack_only {
             &scope.current
