@@ -348,3 +348,23 @@ fn manifest_consistent_across_create_remove_create_cycles() {
         dirs
     );
 }
+
+#[test]
+fn parked_slot_does_not_hold_trunk_checked_out() {
+    let (repo, home) = repo_with_gitignore();
+
+    // Move the main worktree off trunk so trunk is not checked out anywhere.
+    repo.git(&["checkout", "-b", "feature-in-main"])
+        .assert_success();
+
+    repo.run_stax_with_env(
+        &["wt", "c", "lane-park", "--no-verify"],
+        &[("HOME", home.as_str())],
+    )
+    .assert_success();
+    repo.run_stax_with_env(&["wt", "rm", "lane-park"], &[("HOME", home.as_str())])
+        .assert_success();
+
+    // Parking must leave the slot detached, never holding `main` checked out.
+    repo.git(&["checkout", "main"]).assert_success();
+}

@@ -115,10 +115,19 @@ pub fn run(
     let mut display_branches: Vec<DisplayBranch> = Vec::new();
     let mut max_column = 0;
     let mut next_column = 0;
+    let trunk_sizes: HashMap<String, usize> = trunk_children
+        .iter()
+        .map(|root| {
+            (
+                root.clone(),
+                count_chain_size(&stack, root, allowed_branches.as_ref()),
+            )
+        })
+        .collect();
     let mut sorted_trunk_children = trunk_children;
     sorted_trunk_children.sort_by(|a, b| {
-        let size_a = count_chain_size(&stack, a, allowed_branches.as_ref());
-        let size_b = count_chain_size(&stack, b, allowed_branches.as_ref());
+        let size_a = trunk_sizes.get(a).copied().unwrap_or(0);
+        let size_b = trunk_sizes.get(b).copied().unwrap_or(0);
         size_b.cmp(&size_a).then_with(|| a.cmp(b))
     });
 
@@ -506,6 +515,7 @@ fn collect_display_branches_with_nesting(
         expanded: bool,
     }
 
+    let chain_sizes = compute_chain_sizes(stack, branch, allowed);
     let mut frames = vec![Frame {
         branch: branch.to_string(),
         column,
@@ -546,7 +556,7 @@ fn collect_display_branches_with_nesting(
                 .children
                 .iter()
                 .filter(|child| allowed.is_none_or(|set| set.contains(*child)))
-                .map(|child| (child, count_chain_size(stack, child, allowed)))
+                .map(|child| (child, chain_sizes.get(child).copied().unwrap_or(0)))
                 .collect();
 
             children_with_sizes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
@@ -570,6 +580,55 @@ fn collect_display_branches_with_nesting(
             }
         }
     }
+}
+
+/// Compute subtree sizes for all branches reachable from `root` in one iterative pass.
+fn compute_chain_sizes(
+    stack: &Stack,
+    root: &str,
+    allowed: Option<&HashSet<String>>,
+) -> HashMap<String, usize> {
+    let mut sizes: HashMap<String, usize> = HashMap::new();
+    if allowed.is_some_and(|set| !set.contains(root)) {
+        return sizes;
+    }
+
+    let mut visiting: HashSet<String> = HashSet::new();
+    let mut frames: Vec<(String, bool)> = vec![(root.to_string(), false)];
+
+    while let Some((branch, expanded)) = frames.pop() {
+        if expanded {
+            visiting.remove(&branch);
+            let mut total = 1usize;
+            if let Some(info) = stack.branches.get(&branch) {
+                for child in &info.children {
+                    if allowed.is_none_or(|set| set.contains(child)) {
+                        total += sizes.get(child).copied().unwrap_or(0);
+                    }
+                }
+            }
+            sizes.insert(branch, total);
+            continue;
+        }
+
+        if sizes.contains_key(&branch) || !visiting.insert(branch.clone()) {
+            continue;
+        }
+
+        frames.push((branch.clone(), true));
+        if let Some(info) = stack.branches.get(&branch) {
+            for child in info.children.iter().rev() {
+                if allowed.is_none_or(|set| set.contains(child))
+                    && !sizes.contains_key(child)
+                    && !visiting.contains(child)
+                {
+                    frames.push((child.clone(), false));
+                }
+            }
+        }
+    }
+
+    sizes
 }
 
 fn count_chain_size(stack: &Stack, root: &str, allowed: Option<&HashSet<String>>) -> usize {

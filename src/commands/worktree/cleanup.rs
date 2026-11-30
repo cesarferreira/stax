@@ -269,28 +269,44 @@ fn evict_excess_idle_slots(repo: &GitRepo, config: &Config) -> Result<()> {
         return Ok(());
     }
 
-    let pool_snapshot = pool::load(&worktrees_dir)?;
-    let mut idle: Vec<pool::Slot> = pool_snapshot
-        .slots
-        .into_iter()
-        .filter(|slot| slot.state == pool::SlotState::Idle)
-        .collect();
-    if idle.len() <= config.worktree.max_idle_slots {
-        return Ok(());
-    }
-
-    idle.sort_by_key(|slot| slot.last_used);
-    let excess = idle.len() - config.worktree.max_idle_slots;
-
-    for slot in idle.into_iter().take(excess) {
-        if slot.path.exists() {
-            let _ = repo.worktree_remove(&slot.path, true);
+    // Claim excess idle slots under the pool lock and drop them from the
+    // manifest before deleting on disk so a concurrent create/lane cannot
+    // adopt a slot that is about to be removed.
+    let to_evict: Vec<std::path::PathBuf> = pool::with_lock(&worktrees_dir, |pool| {
+        let mut idle: Vec<(u64, std::path::PathBuf)> = pool
+            .slots
+            .iter()
+            .filter(|slot| slot.state == pool::SlotState::Idle)
+            .map(|slot| (slot.last_used, slot.path.clone()))
+            .collect();
+        if idle.len() <= config.worktree.max_idle_slots {
+            return Ok(Vec::new());
         }
-        let path = slot.path.clone();
-        let _ = pool::with_lock(&worktrees_dir, |pool| {
-            pool.remove_path(&path);
-            Ok(())
-        });
+
+        idle.sort_by_key(|(last_used, _)| *last_used);
+        let excess = idle.len() - config.worktree.max_idle_slots;
+        let paths: Vec<std::path::PathBuf> = idle
+            .into_iter()
+            .take(excess)
+            .map(|(_, path)| path)
+            .collect();
+        for path in &paths {
+            pool.remove_path(path);
+        }
+        Ok(paths)
+    })?;
+
+    let mut first_err: Option<anyhow::Error> = None;
+    for path in to_evict {
+        if path.exists()
+            && let Err(err) = repo.worktree_remove(&path, true)
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
     }
 
     Ok(())

@@ -790,55 +790,67 @@ fn collect_display_branches_with_nesting(
     result: &mut Vec<DisplayBranch>,
     max_column: &mut usize,
 ) -> Result<()> {
+    struct Frame {
+        branch: String,
+        column: usize,
+        expanded: bool,
+    }
+
     let mut active = HashSet::new();
     let mut seen = HashSet::new();
-    collect_recursive(
-        stack,
-        branch,
-        base_column,
-        result,
-        max_column,
-        &mut active,
-        &mut seen,
-    )
-}
+    let mut frames = vec![Frame {
+        branch: branch.to_string(),
+        column: base_column,
+        expanded: false,
+    }];
 
-fn collect_recursive(
-    stack: &Stack,
-    branch: &str,
-    column: usize,
-    result: &mut Vec<DisplayBranch>,
-    max_column: &mut usize,
-    active: &mut HashSet<String>,
-    seen: &mut HashSet<String>,
-) -> Result<()> {
-    if active.contains(branch) {
-        anyhow::bail!("Cycle detected in stack metadata at branch '{}'", branch);
-    }
-    if seen.contains(branch) {
-        return Ok(());
-    }
+    while let Some(frame) = frames.pop() {
+        if frame.expanded {
+            active.remove(&frame.branch);
+            result.push(DisplayBranch {
+                name: frame.branch,
+                column: frame.column,
+            });
+            continue;
+        }
 
-    active.insert(branch.to_string());
-    seen.insert(branch.to_string());
-    *max_column = (*max_column).max(column);
+        if active.contains(&frame.branch) {
+            anyhow::bail!(
+                "Cycle detected in stack metadata at branch '{}'",
+                frame.branch
+            );
+        }
+        if seen.contains(&frame.branch) {
+            continue;
+        }
 
-    if let Some(info) = stack.branches.get(branch) {
-        let mut children: Vec<&String> = info.children.iter().collect();
+        active.insert(frame.branch.clone());
+        seen.insert(frame.branch.clone());
+        *max_column = (*max_column).max(frame.column);
 
-        if !children.is_empty() {
-            children.sort();
-            for (i, child) in children.iter().enumerate() {
-                collect_recursive(stack, child, column + i, result, max_column, active, seen)?;
+        let branch_name = frame.branch;
+        let column = frame.column;
+        frames.push(Frame {
+            branch: branch_name.clone(),
+            column,
+            expanded: true,
+        });
+
+        if let Some(info) = stack.branches.get(&branch_name) {
+            let mut children: Vec<&String> = info.children.iter().collect();
+            if !children.is_empty() {
+                children.sort();
+                for (i, child) in children.into_iter().enumerate().rev() {
+                    frames.push(Frame {
+                        branch: child.clone(),
+                        column: column + i,
+                        expanded: false,
+                    });
+                }
             }
         }
     }
 
-    active.remove(branch);
-    result.push(DisplayBranch {
-        name: branch.to_string(),
-        column,
-    });
     Ok(())
 }
 
@@ -1210,5 +1222,71 @@ mod tests {
 
         assert_eq!(strip_ansi(&rendered).chars().count(), 16);
         assert!(strip_ansi(&rendered).starts_with('›'));
+    }
+
+    #[test]
+    fn collect_display_branches_handles_deep_stack_and_detects_cycles() {
+        use crate::engine::stack::StackBranch;
+
+        let make_branch = |name: &str, parent: Option<&str>, children: Vec<String>| StackBranch {
+            name: name.to_string(),
+            parent: parent.map(str::to_string),
+            parent_revision: None,
+            children,
+            needs_restack: false,
+            pr_number: None,
+            pr_state: None,
+            pr_is_draft: None,
+        };
+
+        // Deep linear chain of 500 branches (no recursion).
+        let mut branches = HashMap::new();
+        for i in 0..500 {
+            let name = format!("b{i}");
+            let parent = (i > 0).then(|| format!("b{}", i - 1));
+            let children = if i + 1 < 500 {
+                vec![format!("b{}", i + 1)]
+            } else {
+                vec![]
+            };
+            branches.insert(
+                name.clone(),
+                make_branch(&name, parent.as_deref(), children),
+            );
+        }
+        let deep_stack = Stack {
+            trunk: "main".to_string(),
+            branches,
+        };
+        let mut result = Vec::new();
+        let mut max_col = 0;
+        collect_display_branches_with_nesting(&deep_stack, "b0", 0, &mut result, &mut max_col)
+            .unwrap();
+        assert_eq!(result.len(), 500);
+        assert_eq!(result.first().unwrap().name, "b499");
+        assert_eq!(result.last().unwrap().name, "b0");
+        assert_eq!(max_col, 0);
+
+        // Cycle detection returns an error instead of looping.
+        let mut cyclic = HashMap::new();
+        cyclic.insert(
+            "a".to_string(),
+            make_branch("a", Some("b"), vec!["b".to_string()]),
+        );
+        cyclic.insert(
+            "b".to_string(),
+            make_branch("b", Some("a"), vec!["a".to_string()]),
+        );
+        let cyclic_stack = Stack {
+            trunk: "main".to_string(),
+            branches: cyclic,
+        };
+        let err =
+            collect_display_branches_with_nesting(&cyclic_stack, "a", 0, &mut Vec::new(), &mut 0)
+                .unwrap_err();
+        assert!(
+            err.to_string().contains("Cycle detected in stack metadata"),
+            "unexpected error: {err}"
+        );
     }
 }

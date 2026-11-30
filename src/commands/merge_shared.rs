@@ -610,6 +610,58 @@ pub(crate) fn print_header_error(title: &str) {
     println!("╰{}╯", "─".repeat(width));
 }
 
+/// Delete merged local/remote branches and remove tracking metadata only when
+/// the local branch was actually deleted (preserving metadata when a branch is
+/// still checked out in another worktree).
+pub(crate) fn cleanup_merged_branches<'a>(
+    repo: &GitRepo,
+    remote_name: &str,
+    merged_branches: impl IntoIterator<Item = &'a str>,
+    quiet: bool,
+) -> Result<()> {
+    let workdir = repo.workdir()?;
+    for branch in merged_branches {
+        let local_deleted = Command::new("git")
+            .args(["branch", "-D", branch])
+            .current_dir(workdir)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+
+        let remote_deleted = Command::new("git")
+            .args(["push", remote_name, "--delete", branch])
+            .current_dir(workdir)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+
+        if local_deleted {
+            let _ = crate::git::refs::delete_metadata(repo.inner(), branch);
+        }
+
+        if !quiet {
+            if local_deleted && remote_deleted {
+                println!("  {} {} deleted", "✓".green(), branch.dimmed());
+            } else if local_deleted {
+                println!("  {} {} deleted (local only)", "✓".green(), branch.dimmed());
+            } else if remote_deleted {
+                println!(
+                    "  {} {} kept locally (checked out in another worktree); remote deleted, tracking metadata preserved",
+                    "warning:".yellow(),
+                    branch.dimmed()
+                );
+            } else {
+                println!(
+                    "  {} {} kept locally (checked out in another worktree); tracking metadata preserved",
+                    "warning:".yellow(),
+                    branch.dimmed()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -878,5 +930,69 @@ mod tests {
 
         assert!(scope.to_merge.is_empty());
         assert_eq!(scope.remaining, vec!["feature-a", "feature-b", "feature-c"]);
+    }
+
+    #[test]
+    fn test_cleanup_merged_branches_preserves_metadata_when_local_branch_survives() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wt_dir = tempfile::TempDir::new().unwrap();
+        let wt_path = wt_dir.path().join("linked-wt");
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(dir.path().join("README.md"), "init\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "initial"]);
+
+        run_git(&["branch", "feature-free"]);
+        run_git(&[
+            "worktree",
+            "add",
+            "-b",
+            "feature-wt",
+            wt_path.to_str().unwrap(),
+        ]);
+
+        let repo = GitRepo::open_from_path(dir.path()).unwrap();
+        let main_rev = repo.branch_commit("main").unwrap();
+        crate::engine::BranchMetadata::new("main", &main_rev)
+            .write(repo.inner(), "feature-free")
+            .unwrap();
+        crate::engine::BranchMetadata::new("main", &main_rev)
+            .write(repo.inner(), "feature-wt")
+            .unwrap();
+
+        cleanup_merged_branches(&repo, "origin", ["feature-free", "feature-wt"], true).unwrap();
+
+        // Deleted branch loses both its branch ref and its metadata ref.
+        assert!(repo.branch_commit("feature-free").is_err());
+        assert!(
+            crate::engine::BranchMetadata::read(repo.inner(), "feature-free")
+                .unwrap()
+                .is_none()
+        );
+
+        // Branch checked out in another worktree survives with its metadata intact.
+        assert!(repo.branch_commit("feature-wt").is_ok());
+        assert!(
+            crate::engine::BranchMetadata::read(repo.inner(), "feature-wt")
+                .unwrap()
+                .is_some()
+        );
     }
 }
