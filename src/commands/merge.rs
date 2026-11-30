@@ -15,6 +15,7 @@ use crate::progress::LiveTimer;
 use crate::remote::RemoteInfo;
 use anyhow::{Context, Result};
 use colored::Colorize;
+use futures_util::stream::{self, StreamExt};
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
@@ -109,14 +110,34 @@ pub fn run(
         ForgeClient::new(info).ok()
     });
 
-    // For branches missing PR metadata, check the forge for existing PRs
+    // For branches missing PR metadata, check the forge for existing PRs concurrently
     if let Some(ref client) = client {
-        for branch_info in &mut scope.to_merge {
-            if branch_info.pr_number.is_none()
-                && let Ok(Some(pr_info)) =
-                    rt.block_on(async { client.find_pr(&branch_info.branch).await })
-            {
-                branch_info.pr_number = Some(pr_info.number);
+        let missing_indices: Vec<(usize, String)> = scope
+            .to_merge
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.pr_number.is_none())
+            .map(|(idx, b)| (idx, b.branch.clone()))
+            .collect();
+        if !missing_indices.is_empty() {
+            let found = rt.block_on(async {
+                stream::iter(missing_indices.into_iter().map(|(idx, branch)| async move {
+                    let pr_num = client
+                        .find_pr(&branch)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|pr| pr.number);
+                    (idx, pr_num)
+                }))
+                .buffer_unordered(crate::parallel::IO_CONCURRENCY_LIMIT)
+                .collect::<Vec<_>>()
+                .await
+            });
+            for (idx, pr_num) in found {
+                if let Some(num) = pr_num {
+                    scope.to_merge[idx].pr_number = Some(num);
+                }
             }
         }
     }
@@ -146,21 +167,44 @@ pub fn run(
 
     let fetch_status_timer = LiveTimer::maybe_new(!quiet, "Fetching PR status...");
 
-    // Fetch status for branches to merge
-    for branch_info in &mut scope.to_merge {
-        if let Some(pr_num) = branch_info.pr_number {
-            let status = rt.block_on(async { client.get_pr_merge_status(pr_num).await })?;
-            branch_info.pr_status = Some(status);
+    // Fetch status for to_merge (required) and remaining (best-effort) concurrently
+    let to_merge_jobs: Vec<(bool, usize, u64)> = scope
+        .to_merge
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, b)| b.pr_number.map(|pr_num| (true, idx, pr_num)))
+        .collect();
+    let remaining_jobs: Vec<(bool, usize, u64)> = scope
+        .remaining
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, b)| b.pr_number.map(|pr_num| (false, idx, pr_num)))
+        .collect();
+    let status_results = rt.block_on(async {
+        stream::iter(to_merge_jobs.into_iter().chain(remaining_jobs).map(
+            |(is_to_merge, idx, pr_num)| {
+                let client = &client;
+                async move { (is_to_merge, idx, client.get_pr_merge_status(pr_num).await) }
+            },
+        ))
+        .buffer_unordered(crate::parallel::IO_CONCURRENCY_LIMIT)
+        .collect::<Vec<_>>()
+        .await
+    });
+
+    let mut to_merge_errors: Vec<(usize, anyhow::Error)> = Vec::new();
+    for (is_to_merge, idx, res) in status_results {
+        if is_to_merge {
+            match res {
+                Ok(status) => scope.to_merge[idx].pr_status = Some(status),
+                Err(err) => to_merge_errors.push((idx, err)),
+            }
+        } else if let Ok(status) = res {
+            scope.remaining[idx].pr_status = Some(status);
         }
     }
-
-    // Fetch status for remaining branches too (for display)
-    for branch_info in &mut scope.remaining {
-        if let Some(pr_num) = branch_info.pr_number
-            && let Ok(status) = rt.block_on(async { client.get_pr_merge_status(pr_num).await })
-        {
-            branch_info.pr_status = Some(status);
-        }
+    if let Some((_, err)) = to_merge_errors.into_iter().min_by_key(|(idx, _)| *idx) {
+        return Err(err);
     }
 
     LiveTimer::maybe_finish_ok(fetch_status_timer, "done");

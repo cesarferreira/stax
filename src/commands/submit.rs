@@ -25,6 +25,7 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 use dialoguer::{Editor, Input, Select, theme::ColorfulTheme};
 use futures_util::future::join_all;
+use futures_util::stream::{self, StreamExt};
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -787,6 +788,54 @@ pub fn run(scope: SubmitScope, options: SubmitOptions) -> Result<()> {
         client = forge_client.clone();
         let mut open_prs_by_head: Option<HashMap<String, PrInfoWithHead>> = None;
 
+        // Prefetch per-branch PR lookups concurrently (read-only GETs) so --no-pr
+        // does not pay N sequential round-trips across the stack.
+        let mut prefetched_prs: HashMap<String, Option<PrInfoWithHead>> = HashMap::new();
+        if let (Some(runtime), Some(forge_client)) = (runtime.as_ref(), forge_client.as_ref()) {
+            let lookup_inputs: Vec<(String, Option<u64>)> = branches_to_submit
+                .iter()
+                .filter(|branch| !empty_set.contains(*branch))
+                .map(|branch| {
+                    let pr_num = BranchMetadata::read(repo.inner(), branch)
+                        .ok()
+                        .flatten()
+                        .and_then(|m| m.pr_info)
+                        .filter(|p| p.number > 0)
+                        .map(|p| p.number);
+                    (branch.clone(), pr_num)
+                })
+                .collect();
+            if !lookup_inputs.is_empty() {
+                let lookup_started_at = Instant::now();
+                let fetched = runtime.block_on(async {
+                    stream::iter(
+                        lookup_inputs
+                            .into_iter()
+                            .map(|(branch, pr_num)| async move {
+                                let mut found = if let Some(num) = pr_num {
+                                    forge_client.get_pr_with_head(num).await.ok()
+                                } else {
+                                    None
+                                };
+                                if found.is_none() {
+                                    found = forge_client
+                                        .find_open_pr_by_head(&branch)
+                                        .await
+                                        .ok()
+                                        .flatten();
+                                }
+                                (branch, found)
+                            }),
+                    )
+                    .buffer_unordered(crate::parallel::IO_CONCURRENCY_LIMIT)
+                    .collect::<Vec<_>>()
+                    .await
+                });
+                timings.open_pr_discovery += lookup_started_at.elapsed();
+                prefetched_prs.extend(fetched);
+            }
+        }
+
         for branch in &branches_to_submit {
             let mut meta = BranchMetadata::read(repo.inner(), branch)?
                 .context(format!("No metadata for branch {}", branch))?;
@@ -810,24 +859,7 @@ pub fn run(scope: SubmitScope, options: SubmitOptions) -> Result<()> {
                 && let (Some(runtime), Some(forge_client)) =
                     (runtime.as_ref(), forge_client.as_ref())
             {
-                let mut found_pr: Option<PrInfoWithHead> = None;
-
-                if let Some(pr_info) = meta.pr_info.as_ref().filter(|p| p.number > 0) {
-                    let lookup_started_at = Instant::now();
-                    found_pr = runtime
-                        .block_on(async { forge_client.get_pr_with_head(pr_info.number).await })
-                        .ok();
-                    timings.open_pr_discovery += lookup_started_at.elapsed();
-                }
-
-                if found_pr.is_none() {
-                    let lookup_started_at = Instant::now();
-                    found_pr = runtime
-                        .block_on(async { forge_client.find_open_pr_by_head(branch).await })
-                        .ok()
-                        .flatten();
-                    timings.open_pr_discovery += lookup_started_at.elapsed();
-                }
+                let mut found_pr: Option<PrInfoWithHead> = prefetched_prs.remove(branch).flatten();
 
                 if found_pr.is_none() && (had_metadata_pr || remote_branches.contains(branch)) {
                     full_scan_fallbacks += 1;
@@ -2254,6 +2286,37 @@ pub fn run(scope: SubmitScope, options: SubmitOptions) -> Result<()> {
         } else {
             stack_links_mode
         };
+        // Prefetch current PR bodies concurrently (read-only GETs) while keeping
+        // mutating PATCH/POST/DELETE calls serial to respect GitHub secondary rate limits.
+        let mut prefetched_bodies: HashMap<u64, String> = HashMap::new();
+        if !stack_link_contexts.is_empty() {
+            let body_results = stream::iter(stack_link_contexts.iter().enumerate().map(
+                |(idx, (pr_number, _, _))| {
+                    let pr_number = *pr_number;
+                    let client = &client;
+                    async move { (idx, pr_number, client.get_pr_body(pr_number).await) }
+                },
+            ))
+            .buffer_unordered(crate::parallel::IO_CONCURRENCY_LIMIT)
+            .collect::<Vec<_>>()
+            .await;
+            let mut first_err: Option<(usize, anyhow::Error)> = None;
+            for (idx, pr_number, res) in body_results {
+                match res {
+                    Ok(body) => {
+                        prefetched_bodies.insert(pr_number, body);
+                    }
+                    Err(err) => {
+                        if first_err.as_ref().is_none_or(|(best, _)| idx < *best) {
+                            first_err = Some((idx, err));
+                        }
+                    }
+                }
+            }
+            if let Some((_, err)) = first_err {
+                return Err(err);
+            }
+        }
         for (pr_number, _branch, stack_link_pr_infos) in &stack_link_contexts {
             let sync_timer =
                 LiveTimer::maybe_new(!quiet, &format!("Syncing stack links on #{}...", pr_number));
@@ -2281,7 +2344,10 @@ pub fn run(scope: SubmitScope, options: SubmitOptions) -> Result<()> {
                 }
             }
 
-            let current_body = client.get_pr_body(*pr_number).await?;
+            let current_body = match prefetched_bodies.remove(pr_number) {
+                Some(body) => body,
+                None => client.get_pr_body(*pr_number).await?,
+            };
             let desired_body = match effective_stack_links_mode {
                 StackLinksMode::Body | StackLinksMode::Both => {
                     upsert_stack_links_in_body(&current_body, &stack_links)

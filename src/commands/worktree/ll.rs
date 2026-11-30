@@ -5,11 +5,14 @@ use colored::Colorize;
 
 pub fn run(json: bool) -> Result<()> {
     let repo = GitRepo::open()?;
-    let details = repo
-        .list_worktrees()?
-        .into_iter()
-        .map(|worktree| compute_worktree_details(&repo, worktree))
-        .collect::<Result<Vec<_>>>()?;
+    let repo_workdir = repo.workdir()?.to_path_buf();
+    let worktrees = repo.list_worktrees()?;
+    let details = crate::parallel::map_ordered(&worktrees, |worktree| {
+        let worker_repo = GitRepo::open_from_path(&repo_workdir)?;
+        compute_worktree_details(&worker_repo, worktree.clone())
+    })
+    .into_iter()
+    .collect::<Result<Vec<_>>>()?;
 
     if json {
         println!(

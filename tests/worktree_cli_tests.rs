@@ -1569,3 +1569,61 @@ fn wt_restack_only_touches_stax_managed_worktrees() {
         stdout
     );
 }
+
+#[test]
+fn wt_restack_rebases_stale_lane_and_skips_when_up_to_date() {
+    let repo = TestRepo::new();
+    let home = repo.clean_home();
+
+    repo.run_stax_with_env(&["wt", "c", "stale-lane"], &[("HOME", home.as_str())])
+        .assert_success();
+
+    // Add a commit inside the lane worktree so it has work to rebase.
+    let lane_path_out =
+        repo.run_stax_with_env(&["wt", "path", "stale-lane"], &[("HOME", home.as_str())]);
+    lane_path_out.assert_success();
+    let lane_path = std::path::PathBuf::from(TestRepo::stdout(&lane_path_out).trim());
+    std::fs::write(lane_path.join("lane.txt"), "lane change\n").unwrap();
+    let status = std::process::Command::new("git")
+        .args(["add", "lane.txt"])
+        .current_dir(&lane_path)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let status = std::process::Command::new("git")
+        .args(["commit", "-m", "lane commit"])
+        .current_dir(&lane_path)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    // Advance trunk in the main worktree so `stale-lane` now needs a restack.
+    repo.create_file("trunk.txt", "trunk advance\n");
+    repo.commit("advance main");
+
+    // First `wt rs` must detect `needs_restack` and rebase `stale-lane` onto `main`.
+    let first = repo.run_stax_with_env(&["wt", "rs"], &[("HOME", home.as_str())]);
+    first.assert_success();
+    let first_stdout = TestRepo::stdout(&first);
+    assert!(
+        first_stdout.contains("stale-lane") && !first_stdout.contains("up to date"),
+        "expected stale lane to be restacked (not skipped), got:\n{}",
+        first_stdout
+    );
+    repo.git(&["merge-base", "--is-ancestor", "main", "stale-lane"])
+        .assert_success();
+
+    // Second `wt rs` should hit the fast-path skip (`up to date`).
+    let second = repo.run_stax_with_env(&["wt", "rs"], &[("HOME", home.as_str())]);
+    second.assert_success();
+    let second_stdout = TestRepo::stdout(&second);
+    assert!(
+        second_stdout.contains("stale-lane") && second_stdout.contains("up to date"),
+        "expected up-to-date lane to be skipped on second run, got:\n{}",
+        second_stdout
+    );
+}
