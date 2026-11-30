@@ -20,10 +20,28 @@ pub fn run(op_id: Option<String>, yes: bool, no_push: bool, quiet: bool) -> Resu
             .context("No operations to undo. Run a stax command first.")?,
     };
 
-    if !receipt.can_undo() {
+    // A receipt whose branches were all recorded unchanged (every submit) only
+    // pushed: there is nothing local to restore.
+    let undo_local = receipt.can_undo()
+        && receipt
+            .local_refs
+            .iter()
+            .any(|entry| !(entry.after_recorded && entry.oid_before == entry.oid_after));
+    let remote_count = receipt
+        .remote_refs
+        .iter()
+        .filter(|r| r.oid_before.is_some())
+        .count();
+    // A push-only operation (submit) has no local refs: only its remote side can be undone.
+    if !undo_local && (remote_count == 0 || no_push) {
         anyhow::bail!(
-            "Operation {} cannot be undone (no refs with before-OIDs)",
-            receipt.op_id
+            "Operation {} cannot be undone ({})",
+            receipt.op_id,
+            if remote_count > 0 {
+                "it only pushed branches; rerun without --no-push"
+            } else {
+                "no refs with before-OIDs"
+            }
         );
     }
 
@@ -46,100 +64,103 @@ pub fn run(op_id: Option<String>, yes: bool, no_push: bool, quiet: bool) -> Resu
         );
     }
 
-    // Check for rebase in progress
-    if repo.rebase_in_progress()? {
-        if !quiet {
-            println!("  {} Aborting in-progress rebase...", "▸".dimmed());
-        }
-        repo.rebase_abort()?;
-    }
-
-    let mut stashed = false;
-    // Check for dirty working tree
-    if repo.is_dirty()? {
-        if quiet {
-            anyhow::bail!("Working tree is dirty. Please stash or commit changes first.");
-        }
-
-        let stash = if yes {
-            true
-        } else {
-            Confirm::with_theme(&ColorfulTheme::default())
-                .with_prompt("Working tree has uncommitted changes. Stash them?")
-                .default(true)
-                .interact()?
-        };
-
-        if stash {
-            stashed = repo.stash_push()?;
+    let mut restored_count = 0;
+    if undo_local {
+        // Check for rebase in progress
+        if repo.rebase_in_progress()? {
             if !quiet {
-                println!("  {} Stashed working tree changes.", "✓".green());
+                println!("  {} Aborting in-progress rebase...", "▸".dimmed());
             }
-        } else {
-            anyhow::bail!("Cannot undo with dirty working tree");
+            repo.rebase_abort()?;
         }
-    }
 
-    if !quiet {
-        println!();
-        println!("{}", "Restoring local refs...".bold());
-    }
-
-    // Pop on every error path too, so the user's edits never stay hidden in the stash.
-    let undone = RepositorySession::open(repo.workdir()?).and_then(|session| {
-        Ok(session.undo_transaction(Some(&receipt.op_id), false, &mut NoopOperationReporter)?)
-    });
-    if stashed {
-        pop_auto_stash(&repo, quiet);
-    }
-    let operation = undone?;
-    let restored_count = match operation.outcome {
-        OperationOutcome::TransactionUndone { changed_refs, .. } => changed_refs.len(),
-        _ => 0,
-    };
-
-    // Handle remote refs
-    if receipt.has_remote_changes() && !no_push {
-        let remote_count = receipt
-            .remote_refs
-            .iter()
-            .filter(|r| r.oid_before.is_some())
-            .count();
-
-        if remote_count > 0 {
-            if !quiet {
-                println!();
-                println!(
-                    "{}",
-                    format!(
-                        "This operation force-pushed {} {} to remote.",
-                        remote_count,
-                        if remote_count == 1 {
-                            "branch"
-                        } else {
-                            "branches"
-                        }
-                    )
-                    .yellow()
-                );
+        let mut stashed = false;
+        // Check for dirty working tree
+        if repo.is_dirty()? {
+            if quiet {
+                anyhow::bail!("Working tree is dirty. Please stash or commit changes first.");
             }
 
-            let push = if yes {
+            let stash = if yes {
                 true
-            } else if quiet {
-                false
             } else {
                 Confirm::with_theme(&ColorfulTheme::default())
-                    .with_prompt("Force-push to restore remote branches too?")
-                    .default(false)
+                    .with_prompt("Working tree has uncommitted changes. Stash them?")
+                    .default(true)
                     .interact()?
             };
 
-            if push {
-                restore_remote_refs(&repo, &receipt, quiet)?;
-            } else if !quiet {
-                println!("  {} Skipping remote restore (local only)", "▸".dimmed());
+            if stash {
+                stashed = repo.stash_push()?;
+                if !quiet {
+                    println!("  {} Stashed working tree changes.", "✓".green());
+                }
+            } else {
+                anyhow::bail!("Cannot undo with dirty working tree");
             }
+        }
+
+        if !quiet {
+            println!();
+            println!("{}", "Restoring local refs...".bold());
+        }
+
+        // Pop on every error path too, so the user's edits never stay hidden in the stash.
+        let undone =
+            RepositorySession::open(repo.workdir()?).and_then(|session| {
+                Ok(session.undo_transaction(
+                    Some(&receipt.op_id),
+                    false,
+                    &mut NoopOperationReporter,
+                )?)
+            });
+        if stashed {
+            pop_auto_stash(&repo, quiet);
+        }
+        restored_count = match undone?.outcome {
+            OperationOutcome::TransactionUndone { changed_refs, .. } => changed_refs.len(),
+            _ => 0,
+        };
+    }
+
+    // Handle remote refs
+    if remote_count > 0 && !no_push {
+        if !quiet {
+            println!();
+            println!(
+                "{}",
+                format!(
+                    "This operation force-pushed {} {} to remote.",
+                    remote_count,
+                    if remote_count == 1 {
+                        "branch"
+                    } else {
+                        "branches"
+                    }
+                )
+                .yellow()
+            );
+        }
+
+        let push = if yes {
+            true
+        } else if quiet {
+            false
+        } else {
+            Confirm::with_theme(&ColorfulTheme::default())
+                .with_prompt("Force-push to restore remote branches too?")
+                .default(false)
+                .interact()?
+        };
+
+        if push {
+            restore_remote_refs(&repo, &receipt, quiet)?;
+        } else if !undo_local {
+            anyhow::bail!(
+                "Nothing was undone: this operation only pushed branches. Rerun with --yes to restore them on the remote."
+            );
+        } else if !quiet {
+            println!("  {} Skipping remote restore (local only)", "▸".dimmed());
         }
     }
 
@@ -147,17 +168,19 @@ pub fn run(op_id: Option<String>, yes: bool, no_push: bool, quiet: bool) -> Resu
     ops::delete_backup_refs(&repo, &receipt.op_id)?;
 
     if !quiet {
+        let (count, kind) = if undo_local {
+            (restored_count, "branch")
+        } else {
+            (remote_count, "remote branch")
+        };
         println!();
         println!(
             "{}",
             format!(
-                "✓ Undone! Restored {} {}.",
-                restored_count,
-                if restored_count == 1 {
-                    "branch"
-                } else {
-                    "branches"
-                }
+                "✓ Undone! Restored {} {}{}.",
+                count,
+                kind,
+                if count == 1 { "" } else { "es" }
             )
             .green()
             .bold()

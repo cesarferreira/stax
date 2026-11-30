@@ -3181,13 +3181,17 @@ impl SyncContext {
             println!();
             println!("{}", "Sync timing summary:".bold());
             for (step, duration) in &self.step_timings {
-                println!("  {:<35} {}", step, format_duration(*duration).dimmed());
+                println!(
+                    "  {:<35} {}",
+                    step,
+                    crate::duration_fmt::format_elapsed(*duration).dimmed()
+                );
             }
             print_restack_branch_timings(&self.restack_branch_timings);
             println!(
                 "  {:<35} {}",
                 "total",
-                format_duration(self.sync_started_at.elapsed()).cyan()
+                crate::duration_fmt::format_elapsed(self.sync_started_at.elapsed()).cyan()
             );
         }
 
@@ -3897,11 +3901,75 @@ fn prune_stale_remote_tracking_refs(
             continue;
         }
         let refname = format!("refs/remotes/{}/{}", remote_name, branch);
+        if !git_ref_exists(workdir, &refname) {
+            continue;
+        }
+        // Before dropping the tracking ref, remember the last-pushed tip while
+        // the local branch has commits beyond it: merged detection needs it to
+        // spare that unpushed work on this and later syncs. It lives in a
+        // private ref so `refs/remotes` (and submit's lease) stay truthful.
+        let saved_tip = last_remote_tip_ref(branch);
+        let save_args = if unpublished_commit_count(workdir, remote_name, &stack.trunk, branch) > 0
+        {
+            vec!["update-ref", saved_tip.as_str(), refname.as_str()]
+        } else {
+            vec!["update-ref", "-d", saved_tip.as_str()]
+        };
+        let _ = Command::new("git")
+            .args(&save_args)
+            .current_dir(workdir)
+            .output();
         let _ = Command::new("git")
             .args(["update-ref", "-d", &refname])
             .current_dir(workdir)
             .status();
     }
+}
+
+/// Where sync remembers the last-pushed tip of a branch whose remote branch is gone.
+fn last_remote_tip_ref(branch: &str) -> String {
+    format!("refs/stax/remote-tips/{}", branch)
+}
+
+/// Commits on `branch` that were never published: not on trunk, not on the
+/// last-known remote branch, and not patch-equivalent to a commit there (so a
+/// local restack of already-pushed commits does not count).
+// shortcut: returns 0 (branch treated as fully published) when neither the
+// tracking ref nor the saved tip exists, e.g. `sync --full` / `git fetch --prune`
+// dropped the tracking ref before a sync could save it. Record the pushed tip
+// in branch metadata at submit time if that case matters.
+fn unpublished_commit_count(workdir: &Path, remote_name: &str, trunk: &str, branch: &str) -> usize {
+    let tracking = format!("refs/remotes/{}/{}", remote_name, branch);
+    let saved_tip = last_remote_tip_ref(branch);
+    let remote_branch = if git_ref_exists(workdir, &tracking) {
+        tracking
+    } else if git_ref_exists(workdir, &saved_tip) {
+        saved_tip
+    } else {
+        return 0;
+    };
+    let range = format!("{}...{}", remote_branch, branch);
+    let remote_trunk = format!("{}/{}", remote_name, trunk);
+    let mut args = vec![
+        "rev-list",
+        "--count",
+        "--cherry-pick",
+        "--right-only",
+        range.as_str(),
+        "--not",
+        trunk,
+    ];
+    if git_ref_exists(workdir, &remote_trunk) {
+        args.push(remote_trunk.as_str());
+    }
+    Command::new("git")
+        .args(&args)
+        .current_dir(workdir)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8_lossy(&output.stdout).trim().parse().ok())
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone)]
@@ -4131,10 +4199,12 @@ pub(super) fn find_merged_branches(
             continue;
         }
 
+        // A merged PR does not cover commits added locally after the merge.
         if matches!(
             info.pr_state.as_deref(),
             Some(state) if state.eq_ignore_ascii_case("merged")
-        ) {
+        ) && unpublished_commit_count(workdir, remote_name, &stack.trunk, branch) == 0
+        {
             merged.push(MergedBranchInfo {
                 branch: branch.clone(),
                 merge_type: MergeType::Ancestor,
@@ -4172,6 +4242,7 @@ pub(super) fn find_merged_branches(
                 info.pr_state.as_deref(),
                 Some(state) if state.eq_ignore_ascii_case("closed")
             )
+            && unpublished_commit_count(workdir, remote_name, &stack.trunk, branch) == 0
         {
             // Remote branch doesn't exist and had a PR - likely merged and deleted
             merged.push(MergedBranchInfo {
@@ -5162,10 +5233,6 @@ fn record_ci_history_for_merged(
     }
 }
 
-fn format_duration(duration: Duration) -> String {
-    crate::duration_fmt::format_elapsed(duration)
-}
-
 fn print_restack_branch_timings(restack_branch_timings: &[RestackBranchTiming]) {
     for timing in restack_branch_timings {
         println!(
@@ -5175,43 +5242,43 @@ fn print_restack_branch_timings(restack_branch_timings: &[RestackBranchTiming]) 
         println!(
             "    {:<31} {}",
             "worktree prep",
-            format_duration(timing.rebase_timings.prepare_context).dimmed()
+            crate::duration_fmt::format_elapsed(timing.rebase_timings.prepare_context).dimmed()
         );
         println!(
             "    {:<31} {}",
             "dirty check",
-            format_duration(timing.rebase_timings.dirty_check).dimmed()
+            crate::duration_fmt::format_elapsed(timing.rebase_timings.dirty_check).dimmed()
         );
         if !timing.rebase_timings.auto_stash_push.is_zero() {
             println!(
                 "    {:<31} {}",
                 "auto-stash push",
-                format_duration(timing.rebase_timings.auto_stash_push).dimmed()
+                crate::duration_fmt::format_elapsed(timing.rebase_timings.auto_stash_push).dimmed()
             );
         }
         println!(
             "    {:<31} {}",
             "git rebase",
-            format_duration(timing.rebase_timings.git_rebase).dimmed()
+            crate::duration_fmt::format_elapsed(timing.rebase_timings.git_rebase).dimmed()
         );
         if !timing.rebase_timings.auto_stash_pop.is_zero() {
             println!(
                 "    {:<31} {}",
                 "auto-stash pop",
-                format_duration(timing.rebase_timings.auto_stash_pop).dimmed()
+                crate::duration_fmt::format_elapsed(timing.rebase_timings.auto_stash_pop).dimmed()
             );
         }
         if !timing.metadata_update.is_zero() {
             println!(
                 "    {:<31} {}",
                 "metadata update",
-                format_duration(timing.metadata_update).dimmed()
+                crate::duration_fmt::format_elapsed(timing.metadata_update).dimmed()
             );
         }
         println!(
             "    {:<31} {}",
             "branch total",
-            format_duration(timing.total()).dimmed()
+            crate::duration_fmt::format_elapsed(timing.total()).dimmed()
         );
     }
 }
@@ -5285,7 +5352,10 @@ fn render_sync_footer(stats: &SyncStats, total_duration: Duration) -> String {
         ));
     }
 
-    parts.push(format!("{}", format_duration(total_duration).cyan()));
+    parts.push(format!(
+        "{}",
+        crate::duration_fmt::format_elapsed(total_duration).cyan()
+    ));
     parts.join(&format!("{}", " | ".dimmed()))
 }
 

@@ -5,14 +5,13 @@ use crate::cache::CiCache;
 use crate::commands::stack_palette;
 use crate::config::Config;
 use crate::engine::{Stack, StackSnapshot};
-use crate::git::{GitRepo, command};
+use crate::git::GitRepo;
 use crate::progress::LiveTimer;
 use crate::remote::{self, RemoteInfo};
 use anyhow::Result;
 use colored::Colorize;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 /// Represents a branch in the display with its column position
 struct DisplayBranch {
@@ -234,7 +233,6 @@ pub fn run(
     let stack = snapshot.stack;
     let config = Config::load()?;
     let worktree_glyph = stack_palette::parse_worktree_glyph_mode(&config.display.worktree_glyph);
-    let workdir = repo.workdir()?;
     let has_tracked = stack.branches.len() > 1;
     let cache_dir = repo.common_git_dir()?;
 
@@ -360,7 +358,7 @@ pub fn run(
         })
         .collect::<Vec<_>>();
     let line_diff_stats = if json {
-        get_line_diff_stats_many(workdir, &line_diff_pairs)
+        get_line_diff_stats_many(repo.inner(), &line_diff_pairs)
     } else {
         vec![(0, 0); ordered_branches.len()]
     };
@@ -869,44 +867,41 @@ fn collect_missing_parent_branches(repo: &GitRepo, stack: &Stack) -> HashMap<Str
     crate::engine::collect_tracked_facts(repo, stack).missing_parent
 }
 
-/// Get line additions and deletions between parent and branch
+/// Line additions and deletions of each branch against its merge base with its parent.
 fn get_line_diff_stats_many(
-    workdir: &Path,
+    repo: &git2::Repository,
     branch_pairs: &[Option<(String, String)>],
 ) -> Vec<(usize, usize)> {
-    crate::parallel::map_ordered(branch_pairs, |pair| {
-        pair.as_ref()
-            .and_then(|(parent, branch)| get_line_diff_stats(workdir, parent, branch))
-            .unwrap_or((0, 0))
-    })
+    branch_pairs
+        .iter()
+        .map(|pair| {
+            pair.as_ref()
+                .and_then(|(parent, branch)| get_line_diff_stats(repo, parent, branch))
+                .unwrap_or((0, 0))
+        })
+        .collect()
 }
 
-fn get_line_diff_stats(workdir: &Path, parent: &str, branch: &str) -> Option<(usize, usize)> {
-    let range = format!("{}...{}", parent, branch);
-    let output = command::output(workdir, &["diff", "--numstat", &range]).ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut additions = 0usize;
-    let mut deletions = 0usize;
-
-    for line in stdout.lines() {
-        let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() >= 2 {
-            // Binary files show "-" instead of numbers
-            if let Ok(add) = parts[0].parse::<usize>() {
-                additions += add;
-            }
-            if let Ok(del) = parts[1].parse::<usize>() {
-                deletions += del;
-            }
-        }
-    }
-
-    Some((additions, deletions))
+/// In-process equivalent of `git diff --numstat parent...branch` totals.
+fn get_line_diff_stats(
+    repo: &git2::Repository,
+    parent: &str,
+    branch: &str,
+) -> Option<(usize, usize)> {
+    let parent_commit = repo.revparse_single(parent).ok()?.peel_to_commit().ok()?;
+    let branch_commit = repo.revparse_single(branch).ok()?.peel_to_commit().ok()?;
+    let base = repo
+        .merge_base(parent_commit.id(), branch_commit.id())
+        .ok()?;
+    let base_tree = repo.find_commit(base).ok()?.tree().ok()?;
+    let branch_tree = branch_commit.tree().ok()?;
+    let mut diff = repo
+        .diff_tree_to_tree(Some(&base_tree), Some(&branch_tree), None)
+        .ok()?;
+    // `git diff` detects renames by default; without this a moved file counts twice.
+    diff.find_similar(None).ok()?;
+    let stats = diff.stats().ok()?;
+    Some((stats.insertions(), stats.deletions()))
 }
 
 #[cfg(test)]

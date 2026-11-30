@@ -377,10 +377,14 @@ pub fn run(
             let fetch_timer = LiveTimer::maybe_new(!quiet, "Fetching latest...");
             let fetch_ok = fetch_remote_for_descendant_rebase(&repo, &remote_info.name)?;
             if !fetch_ok {
-                LiveTimer::maybe_finish_warn(fetch_timer, "warning");
-            } else {
-                LiveTimer::maybe_finish_ok(fetch_timer, "done");
+                // Rebasing onto a stale remote trunk would leave out the commit just merged.
+                LiveTimer::maybe_finish_err(fetch_timer, "failed");
+                let reason = "Fetch failed; not rebasing onto a stale trunk".to_string();
+                branches[idx + 1].status = LandStatus::Failed(reason.clone());
+                failed_pr = Some((next_branch_name, next_pr, reason));
+                break;
             }
+            LiveTimer::maybe_finish_ok(fetch_timer, "done");
 
             // Rebase next branch onto trunk
             let rebase_timer = LiveTimer::maybe_new(

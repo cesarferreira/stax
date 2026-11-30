@@ -7,7 +7,7 @@ use super::{
     OperationSideEffects, OperationStage, RepositorySession, TransactionSummary,
 };
 use crate::application::repository::MutationTargets;
-use crate::ops::receipt::OpReceipt;
+use crate::ops::receipt::{OpReceipt, OpStatus};
 
 impl RepositorySession {
     /// Restore a transaction's local before-state.
@@ -135,6 +135,37 @@ fn apply_history(
             "Use the explicit CLI remote recovery flow",
             anyhow::anyhow!("remote update requested"),
         ));
+    }
+    // A branch at neither end of this operation was changed since; restoring
+    // it would drop those newer commits. Unfinished operations are exempt:
+    // their refs are legitimately mid-way.
+    if receipt.status == OpStatus::Success {
+        let moved: Vec<&str> = receipt
+            .local_refs
+            .iter()
+            .filter(|entry| {
+                entry.refname.starts_with("refs/heads/")
+                    && (entry.after_recorded || entry.oid_after.is_some())
+            })
+            .filter(|entry| {
+                let current = repo.rev_parse(&entry.refname).ok();
+                current != entry.oid_before && current != entry.oid_after
+            })
+            .map(|entry| entry.branch.as_str())
+            .collect();
+        if !moved.is_empty() {
+            return Err(input_error(
+                request,
+                OperationErrorKind::PreconditionFailed,
+                format!(
+                    "{} changed since this operation; {} it would discard the newer commits",
+                    moved.join(", "),
+                    if redo { "redoing" } else { "undoing" }
+                ),
+                "Undo the newer operations first, or move the branch yourself with git",
+                anyhow::anyhow!("ref is at neither its recorded before nor after commit"),
+            ));
+        }
     }
     let stage = if redo {
         OperationStage::RedoingTransaction

@@ -86,3 +86,31 @@ fn status_labels_missing_parent_instead_of_needs_restack() {
         "missing-parent-only status should not suggest restack, got: {stdout}"
     );
 }
+
+#[test]
+fn status_json_counts_lines_against_the_parent() {
+    let repo = TestRepo::new();
+    repo.create_file("stats.txt", "one\ntwo\nthree\n");
+    repo.commit("Add three lines on main");
+    repo.run_stax(&["bc", "line-stats"]).assert_success();
+    let branch = repo.current_branch();
+    // Rename plus one appended line: without rename detection this would
+    // count as 4 added / 3 deleted, which is not what `git diff` reports.
+    repo.git(&["mv", "stats.txt", "renamed.txt"])
+        .assert_success();
+    repo.create_file("renamed.txt", "one\ntwo\nthree\nfour\n");
+    repo.commit("Rename and append");
+
+    let output = repo.run_stax(&["status", "--json"]);
+    output.assert_success();
+    let status: Value =
+        serde_json::from_str(&TestRepo::stdout(&output)).expect("status JSON should parse");
+    let entry = status["branches"]
+        .as_array()
+        .expect("branches")
+        .iter()
+        .find(|entry| entry["name"].as_str() == Some(branch.as_str()))
+        .expect("branch entry");
+    assert_eq!(entry["lines_added"], 1, "{entry}");
+    assert_eq!(entry["lines_deleted"], 0, "{entry}");
+}

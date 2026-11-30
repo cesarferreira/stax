@@ -138,15 +138,23 @@ fn run_status() -> Result<()> {
     );
     print!("{}", output);
 
-    // Spawn a background `stax ci` refresh when the cache is older than 90 seconds so the
-    // status bar stays current without the user having to run stax ci manually.
+    // Spawn a background `stax ci` refresh when the cache is stale so the status bar
+    // stays current without the user having to run stax ci manually.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    if now.saturating_sub(cache.last_refresh) > 90
+    let attempt_marker = cache_dir.join("stax").join("ci-refresh-attempt");
+    let last_attempt = std::fs::read_to_string(&attempt_marker)
+        .ok()
+        .and_then(|at| at.trim().parse().ok());
+    if should_spawn_ci_refresh(now, cache.last_refresh, last_attempt)
         && let Ok(exe) = std::env::current_exe()
     {
+        if let Some(dir) = attempt_marker.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&attempt_marker, now.to_string());
         let _ = std::process::Command::new(exe)
             .arg("ci")
             .stdout(std::process::Stdio::null())
@@ -155,6 +163,18 @@ fn run_status() -> Result<()> {
     }
 
     Ok(())
+}
+
+const CI_REFRESH_INTERVAL_SECS: u64 = 90;
+
+/// Refresh when the cache is stale, unless a refresh was already started
+/// recently: tmux redraws every few seconds, and a slow or failing `stax ci`
+/// never updates `last_refresh`, so without this every redraw spawns another.
+// shortcut: time-based, not a lock. A `stax ci` slower than 90s still overlaps
+// with the next one; switch to a pid/lock file if that shows up.
+fn should_spawn_ci_refresh(now: u64, last_refresh: u64, last_attempt: Option<u64>) -> bool {
+    now.saturating_sub(last_refresh) > CI_REFRESH_INTERVAL_SECS
+        && last_attempt.is_none_or(|at| now.saturating_sub(at) > CI_REFRESH_INTERVAL_SECS)
 }
 
 fn run_popup() -> Result<()> {
@@ -295,5 +315,17 @@ mod tests {
             !result.contains(&long),
             "full branch name should not appear: {result}"
         );
+    }
+
+    #[test]
+    fn ci_refresh_is_not_respawned_while_an_attempt_is_recent() {
+        // Stale cache, no attempt yet: spawn.
+        assert!(should_spawn_ci_refresh(1_000, 0, None));
+        // Stale cache, but a refresh was started 10s ago (still running or failed): wait.
+        assert!(!should_spawn_ci_refresh(1_000, 0, Some(990)));
+        // The earlier attempt is old enough: try again.
+        assert!(should_spawn_ci_refresh(1_000, 0, Some(900)));
+        // Fresh cache: nothing to do.
+        assert!(!should_spawn_ci_refresh(1_000, 950, None));
     }
 }
