@@ -2,6 +2,32 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.123.0] - 2026-12-01
+
+### 🐛 Bug Fixes
+
+- *(worktree)* Claim excess idle slots under pool lock before eviction
+- *(worktree)* Detach parked slots onto trunk instead of checking it out
+- *(auth)* Create credentials file with 0600 permissions before writing token
+- *(merge)* Preserve metadata when local branch deletion fails and share cleanup
+- *(checkout)* Make branch tree traversal iterative to prevent stack overflow
+- *(ops)* Save receipts atomically and use getrandom for op IDs
+- Close audit findings in undo, merge cleanup, forge paging and worktree pool
+- Close the remaining audit findings in sync, undo, merge, tmux and status
+- *(sync)* Keep the tracking ref when the pushed tip cannot be saved; drop saved tips of deleted branches
+
+### 💼 Other
+
+- Add `st rs --tags` to fetch all remote tags ([#975](https://github.com/cesarferreira/stax/issues/975))
+- Consolidate project guidance in AGENTS.md ([#985](https://github.com/cesarferreira/stax/issues/985))
+
+### ⚡ Performance
+
+- *(log)* Compute subtree sizes once per root instead of per child
+- *(merge)* Parallelize pre-flight PR lookup and status fetches
+- *(submit)* Parallelize --no-pr PR discovery and stack-link body prefetch
+- *(worktree)* Inspect worktrees concurrently in stax wt ll
+- *(worktree)* Skip up-to-date worktrees in stax wt rs
 ## [0.122.0] - 2026-11-27
 
 ### 💼 Other
@@ -18,6 +44,10 @@ All notable changes to this project will be documented in this file.
 - Add `stax history` for a compact one-line git log
 - Show release notes on the first run after an upgrade ([#973](https://github.com/cesarferreira/stax/issues/973))
 - Show durations over a minute as minutes and seconds ([#974](https://github.com/cesarferreira/stax/issues/974))
+
+### ⚙️ Miscellaneous Tasks
+
+- Release
 ## [0.121.0] - 2026-11-20
 
 ### 💼 Other
