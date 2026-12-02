@@ -60,6 +60,41 @@ fn tree_target_width(max_column: usize) -> usize {
     (max_column + 1) * 2
 }
 
+/// Columns kept for the branch name when a wide graph is squeezed into the pane.
+const MIN_NAME_WIDTH: usize = 20;
+
+/// Clips graph glyphs (all single-width) to `budget` columns, marking the cut with `…`.
+/// Branch rows keep their rightmost lanes (where the node is); the trunk row keeps its start.
+fn clip_graph(
+    spans: Vec<Span<'static>>,
+    budget: usize,
+    keep_right: bool,
+) -> (Vec<Span<'static>>, usize) {
+    let mut chars: Vec<(char, Style)> = spans
+        .iter()
+        .flat_map(|span| span.content.chars().map(move |c| (c, span.style)))
+        .collect();
+    if chars.len() <= budget {
+        let width = chars.len();
+        return (spans, width);
+    }
+    if budget == 0 {
+        return (Vec::new(), 0);
+    }
+    if keep_right {
+        chars.drain(..chars.len() - budget);
+        chars[0].0 = '…';
+    } else {
+        chars.truncate(budget);
+        chars[budget - 1].0 = '…';
+    }
+    let spans = chars
+        .into_iter()
+        .map(|(c, style)| Span::styled(c.to_string(), style))
+        .collect();
+    (spans, budget)
+}
+
 fn append_padding(spans: &mut Vec<Span<'static>>, visual_width: usize, target_width: usize) {
     let padding = target_width.saturating_sub(visual_width) + 1;
     push_plain_span(spans, " ".repeat(padding));
@@ -81,44 +116,34 @@ fn direct_trunk_child_max_column<B: Borrow<BranchDisplay>>(
 fn append_branch_tree<B: Borrow<BranchDisplay>>(
     branches: &[B],
     row_index: usize,
-    max_column: usize,
     spans: &mut Vec<Span<'static>>,
 ) {
     let branch = branches[row_index].borrow();
     let prev_column = (row_index > 0).then(|| branches[row_index - 1].borrow().column);
     let needs_corner = prev_column.is_some_and(|column| column > branch.column);
-    let mut visual_width = 0;
 
     for column in 0..=branch.column {
         if column == branch.column {
             push_lane_span(spans, column, if branch.is_current { "◉" } else { "○" });
-            visual_width += 1;
 
             if needs_corner {
                 push_lane_span(spans, column, "─┘");
-                visual_width += 2;
             }
         } else {
             push_lane_span(spans, column, "│");
             push_plain_span(spans, " ");
-            visual_width += 2;
         }
     }
-
-    append_padding(spans, visual_width, tree_target_width(max_column));
 }
 
 fn append_trunk_tree<B: Borrow<BranchDisplay>>(
     branches: &[B],
     trunk: &BranchDisplay,
-    max_column: usize,
     spans: &mut Vec<Span<'static>>,
 ) {
     let trunk_child_max_column = direct_trunk_child_max_column(branches, &trunk.name);
-    let mut visual_width = 0;
 
     push_lane_span(spans, 0, if trunk.is_current { "◉" } else { "○" });
-    visual_width += 1;
 
     if trunk_child_max_column >= 1 {
         for column in 1..=trunk_child_max_column {
@@ -127,11 +152,8 @@ fn append_trunk_tree<B: Borrow<BranchDisplay>>(
             } else {
                 push_lane_span(spans, column, "─┘");
             }
-            visual_width += 2;
         }
     }
-
-    append_padding(spans, visual_width, tree_target_width(max_column));
 }
 
 fn branch_name_style(branch: &BranchDisplay) -> Style {
@@ -149,6 +171,7 @@ fn stack_tree_line<B: Borrow<BranchDisplay>>(
     row_index: usize,
     selected_index: usize,
     max_column: usize,
+    graph_budget: usize,
 ) -> RenderedStackTreeLine {
     let branch = branches[row_index].borrow();
     let is_selected = row_index == selected_index;
@@ -166,11 +189,19 @@ fn stack_tree_line<B: Borrow<BranchDisplay>>(
         push_plain_span(&mut spans, "  ");
     }
 
+    let mut graph = Vec::new();
     if branch.is_trunk {
-        append_trunk_tree(branches, branch, max_column, &mut spans);
+        append_trunk_tree(branches, branch, &mut graph);
     } else {
-        append_branch_tree(branches, row_index, max_column, &mut spans);
+        append_branch_tree(branches, row_index, &mut graph);
     }
+    let (graph, graph_width) = clip_graph(graph, graph_budget, !branch.is_trunk);
+    spans.extend(graph);
+    append_padding(
+        &mut spans,
+        graph_width,
+        tree_target_width(max_column).min(graph_budget),
+    );
 
     push_styled_span(&mut spans, branch.name.clone(), branch_name_style(branch));
 
@@ -192,6 +223,10 @@ pub fn render_stack_tree(f: &mut Frame, app: &App, area: Rect) {
 
     // Find max column for proper alignment
     let max_column = branches.iter().map(|b| b.column).max().unwrap_or(0);
+    // Borders (2), selection marker (2) and the gap before the name (1).
+    let graph_budget = (area.width as usize)
+        .saturating_sub(5 + MIN_NAME_WIDTH)
+        .max(4);
 
     let items: Vec<ListItem> = if branches.is_empty() {
         vec![ListItem::new(Line::from(vec![Span::styled(
@@ -265,7 +300,7 @@ pub fn render_stack_tree(f: &mut Frame, app: &App, area: Rect) {
                 }
 
                 let mut rendered_line =
-                    stack_tree_line(&branches, i, app.selected_index, max_column);
+                    stack_tree_line(&branches, i, app.selected_index, max_column, graph_budget);
                 rendered_line.spans.extend(status_spans);
 
                 ListItem::new(rendered_line.into_line()).style(stack_tree_item_style(is_selected))
@@ -378,10 +413,10 @@ mod tests {
         ];
 
         let max_column = branches.iter().map(|branch| branch.column).max().unwrap();
-        let first = stack_tree_line(&branches, 0, 1, max_column);
-        let child = stack_tree_line(&branches, 1, 1, max_column);
-        let parent = stack_tree_line(&branches, 2, 1, max_column);
-        let trunk = stack_tree_line(&branches, 3, 1, max_column);
+        let first = stack_tree_line(&branches, 0, 1, max_column, usize::MAX);
+        let child = stack_tree_line(&branches, 1, 1, max_column, usize::MAX);
+        let parent = stack_tree_line(&branches, 2, 1, max_column, usize::MAX);
+        let trunk = stack_tree_line(&branches, 3, 1, max_column, usize::MAX);
 
         assert_eq!(plain(&first), "  ○    feature/a");
         assert_eq!(plain(&child), "› │ ○  feature/b-child");
@@ -390,9 +425,26 @@ mod tests {
     }
 
     #[test]
+    fn stack_tree_clips_wide_graph_so_branch_names_stay_visible() {
+        // Issue #957: many sibling lanes padded every name off the pane.
+        let mut branches: Vec<_> = (0..10)
+            .map(|c| branch(&format!("feature/{c}"), Some("main"), c, false))
+            .collect();
+        branches.push(trunk("main"));
+
+        let deep = stack_tree_line(&branches, 9, 5, 9, 8);
+        let shallow = stack_tree_line(&branches, 0, 5, 9, 8);
+        let main = stack_tree_line(&branches, 10, 5, 9, 8);
+
+        assert_eq!(plain(&deep), "  …│ │ │ ○ feature/9");
+        assert_eq!(plain(&shallow), "  ○        feature/0");
+        assert_eq!(plain(&main), "  ○─┴─┴─┴… main");
+    }
+
+    #[test]
     fn stack_tree_uses_ls_lane_colors_for_graph_and_branch_names() {
         let branches = vec![branch("feature/b", Some("main"), 1, false)];
-        let line = stack_tree_line(&branches, 0, 0, 1);
+        let line = stack_tree_line(&branches, 0, 0, 1, usize::MAX);
 
         assert_eq!(line.spans[1].style.fg, Some(Color::Rgb(56, 189, 248)));
         assert_eq!(line.spans[3].style.fg, Some(Color::Rgb(74, 222, 128)));
@@ -408,7 +460,7 @@ mod tests {
     #[test]
     fn stack_tree_list_renders_checkout_picker_background_on_selected_row() {
         let branches = vec![branch("feature/b", Some("main"), 0, true)];
-        let item = ListItem::new(stack_tree_line(&branches, 0, 0, 0).into_line())
+        let item = ListItem::new(stack_tree_line(&branches, 0, 0, 0, usize::MAX).into_line())
             .style(stack_tree_item_style(true));
         let list = List::new(vec![item]).highlight_style(stack_tree_item_style(true));
         let mut state = ListState::default();
