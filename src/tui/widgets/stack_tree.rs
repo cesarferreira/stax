@@ -1,5 +1,6 @@
 use crate::commands::stack_palette;
 use crate::tui::app::{App, BranchDisplay, FocusedPane, Mode};
+use crate::tui::widgets::details::truncate_middle;
 use ratatui::{
     Frame,
     layout::Rect,
@@ -61,10 +62,12 @@ fn tree_target_width(max_column: usize) -> usize {
 }
 
 /// Columns kept for the branch name when a wide graph is squeezed into the pane.
-const MIN_NAME_WIDTH: usize = 20;
+const MIN_NAME_WIDTH: usize = 12;
 
-/// Clips graph glyphs (all single-width) to `budget` columns, marking the cut with `…`.
+/// Clips graph glyphs (treated as single-width, as ratatui's unicode-width does) to `budget` columns, marking the cut with `…`.
 /// Branch rows keep their rightmost lanes (where the node is); the trunk row keeps its start.
+// shortcut: per-row clipping misaligns lanes across clipped rows (lane colour still identifies
+// them); upgrade to a shared horizontal viewport if users need the full topology in wide stacks.
 fn clip_graph(
     spans: Vec<Span<'static>>,
     budget: usize,
@@ -171,8 +174,11 @@ fn stack_tree_line<B: Borrow<BranchDisplay>>(
     row_index: usize,
     selected_index: usize,
     max_column: usize,
-    graph_budget: usize,
+    inner_width: usize,
 ) -> RenderedStackTreeLine {
+    // Selection marker (2) and the gap before the name (1).
+    let graph_budget = inner_width.saturating_sub(3 + MIN_NAME_WIDTH).max(4);
+    let graph_target = tree_target_width(max_column).min(graph_budget);
     let branch = branches[row_index].borrow();
     let is_selected = row_index == selected_index;
     let mut spans = Vec::new();
@@ -197,13 +203,14 @@ fn stack_tree_line<B: Borrow<BranchDisplay>>(
     }
     let (graph, graph_width) = clip_graph(graph, graph_budget, !branch.is_trunk);
     spans.extend(graph);
-    append_padding(
-        &mut spans,
-        graph_width,
-        tree_target_width(max_column).min(graph_budget),
-    );
+    append_padding(&mut spans, graph_width, graph_target);
 
-    push_styled_span(&mut spans, branch.name.clone(), branch_name_style(branch));
+    let name_room = inner_width.saturating_sub(graph_target + 3);
+    push_styled_span(
+        &mut spans,
+        truncate_middle(&branch.name, name_room),
+        branch_name_style(branch),
+    );
 
     RenderedStackTreeLine { spans }
 }
@@ -223,10 +230,7 @@ pub fn render_stack_tree(f: &mut Frame, app: &App, area: Rect) {
 
     // Find max column for proper alignment
     let max_column = branches.iter().map(|b| b.column).max().unwrap_or(0);
-    // Borders (2), selection marker (2) and the gap before the name (1).
-    let graph_budget = (area.width as usize)
-        .saturating_sub(5 + MIN_NAME_WIDTH)
-        .max(4);
+    let inner_width = area.width.saturating_sub(2) as usize; // borders
 
     let items: Vec<ListItem> = if branches.is_empty() {
         vec![ListItem::new(Line::from(vec![Span::styled(
@@ -300,7 +304,7 @@ pub fn render_stack_tree(f: &mut Frame, app: &App, area: Rect) {
                 }
 
                 let mut rendered_line =
-                    stack_tree_line(&branches, i, app.selected_index, max_column, graph_budget);
+                    stack_tree_line(&branches, i, app.selected_index, max_column, inner_width);
                 rendered_line.spans.extend(status_spans);
 
                 ListItem::new(rendered_line.into_line()).style(stack_tree_item_style(is_selected))
@@ -432,13 +436,33 @@ mod tests {
             .collect();
         branches.push(trunk("main"));
 
-        let deep = stack_tree_line(&branches, 9, 5, 9, 8);
-        let shallow = stack_tree_line(&branches, 0, 5, 9, 8);
-        let main = stack_tree_line(&branches, 10, 5, 9, 8);
+        let deep = stack_tree_line(&branches, 9, 5, 9, 23);
+        let shallow = stack_tree_line(&branches, 0, 5, 9, 23);
+        let main = stack_tree_line(&branches, 10, 5, 9, 23);
 
         assert_eq!(plain(&deep), "  …│ │ │ ○ feature/9");
         assert_eq!(plain(&shallow), "  ○        feature/0");
         assert_eq!(plain(&main), "  ○─┴─┴─┴… main");
+
+        branches.insert(10, branch("feature/8b", Some("main"), 8, false));
+        let corner = stack_tree_line(&branches, 10, 5, 9, 23);
+        assert_eq!(plain(&corner), "  …│ │ ○─┘ feature/8b");
+        assert_eq!(
+            plain(&stack_tree_line(&branches, 9, 5, 9, 16)),
+            "  …│ ○ feature/9"
+        );
+    }
+
+    #[test]
+    fn stack_tree_keeps_small_stacks_unclipped_at_80_columns() {
+        let branches: Vec<_> = (0..4)
+            .map(|c| branch(&format!("feature/lane-{c}"), Some("main"), c, false))
+            .collect();
+        let app_width = 80u16;
+        // Mirrors the Percentage(38) stack pane in tui/ui.rs.
+        let pane = Rect::new(0, 0, app_width * 38 / 100, 1);
+        let line = stack_tree_line(&branches, 3, 0, 3, pane.width as usize - 2);
+        assert_eq!(plain(&line), "  │ │ │ ○  feature/lane-3");
     }
 
     #[test]

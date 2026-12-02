@@ -304,7 +304,7 @@ fn truncate(text: &str, max_len: usize) -> String {
     }
 }
 
-fn truncate_middle(text: &str, max_len: usize) -> String {
+pub(crate) fn truncate_middle(text: &str, max_len: usize) -> String {
     let chars = text.chars().collect::<Vec<_>>();
     if chars.len() <= max_len {
         return text.to_string();
