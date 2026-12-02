@@ -168,6 +168,8 @@ mod submit_temp_restack_tests;
 mod sweep_tests;
 #[path = "sync_confirm_tests.rs"]
 mod sync_confirm_tests;
+#[path = "sync_diverged_trunk_tests.rs"]
+mod sync_diverged_trunk_tests;
 #[path = "sync_dry_run_tests.rs"]
 mod sync_dry_run_tests;
 #[path = "sync_fetch_tests.rs"]
