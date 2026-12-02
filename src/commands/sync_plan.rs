@@ -2,9 +2,9 @@ use crate::commands::sync::{
     BlockingWorktreeCleanup, GetScope, MergeType, MergedBranchInfo, PartialMergeReason,
     StashPolicy, count_commits_between, diff_line_stats_between, find_merged_branches,
     find_partially_merged_notes, find_upstream_gone_branches, imported_branches_for_cleanup,
-    init_forge_client, is_ancestor, local_branch_exists, plan_blocking_worktree_cleanup,
-    print_cleanup_candidates, print_retained_closed_prs, resolve_fallback_parent_skipping_doomed,
-    resolve_ref_oid, retained_closed_prs,
+    init_forge_client, is_ancestor, local_branch_exists, local_changes_already_on,
+    plan_blocking_worktree_cleanup, print_cleanup_candidates, print_retained_closed_prs,
+    resolve_fallback_parent_skipping_doomed, resolve_ref_oid, retained_closed_prs,
 };
 use crate::config::Config;
 use crate::engine::branch_detect::has_unique_commits_since_any_base;
@@ -120,6 +120,13 @@ pub(super) fn classify_trunk_plan(
                 target: remote_oid.to_string(),
             },
         }
+    } else if !safe && local_changes_already_on(workdir, &local_oid, remote_oid) {
+        // Diverged, but every local-only change is already upstream: sync resets.
+        // shortcut: on a dirty trunk the real `reset --keep` may still refuse; the plan
+        // doesn't model that.
+        TrunkPlan::ResetToRemote {
+            target: remote_oid.to_string(),
+        }
     } else {
         let ahead = count_commits_between(workdir, remote_oid, &local_oid).unwrap_or(0);
         let behind = count_commits_between(workdir, &local_oid, remote_oid).unwrap_or(0);
@@ -169,7 +176,7 @@ pub(super) fn render_trunk_plan(trunk: &str, plan: &TrunkPlan) {
         }
         TrunkPlan::ResetToRemote { target } => {
             println!(
-                "  {} would reset {} to remote ({}) — dirty working tree, non-fast-forward fallback",
+                "  {} would reset {} to remote ({})",
                 "⚠".yellow(),
                 trunk.cyan(),
                 short_sha(target).dimmed(),

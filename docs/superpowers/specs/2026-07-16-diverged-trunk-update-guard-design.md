@@ -14,7 +14,7 @@ The same unsafe path is available through `stax sync --restack` because update d
 - `stax update` must not enter its submit phase after the sync failure.
 - The error must name both trunk refs and tell the user to inspect and reconcile them before retrying.
 - Plain `stax sync` without `--restack` keeps its existing behavior: fetch what it can, preserve local trunk commits, finish without rewriting feature branches, and print the existing follow-up warning.
-- Stax must never reset or discard divergent local trunk commits automatically.
+- Stax must never reset or discard divergent local trunk commits automatically. (Later relaxed: sync resets trunk when every local-only change is already upstream by content, since that loses nothing and `stax undo` restores the commits.)
 
 ## Design
 

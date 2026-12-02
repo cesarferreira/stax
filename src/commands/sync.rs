@@ -910,12 +910,21 @@ impl SyncContext {
                         // Already up to date — nothing to do.
                         LiveTimer::maybe_finish_timed(update_timer);
                     }
-                    (Some(_), Some(_)) => {
+                    (Some(ref local_oid), Some(_)) => {
                         // Check if a fast-forward is safe (local trunk is an ancestor of remote).
                         let ff_possible =
                             is_ancestor(&self.workdir, &self.stack.trunk, &self.remote_trunk_ref);
+                        // Diverged, but the local-only commits already landed upstream
+                        // (e.g. squash-merged): moving trunk to the remote loses nothing.
+                        let already_upstream = !ff_possible
+                            && !self.safe
+                            && local_changes_already_on(
+                                &self.workdir,
+                                &self.stack.trunk,
+                                &self.remote_trunk_ref,
+                            );
 
-                        if ff_possible {
+                        if ff_possible || already_upstream {
                             let workdir = self.workdir.clone();
                             self.plan_trunk_move(repo, &workdir)?;
                             let output = Command::new("git")
@@ -926,13 +935,22 @@ impl SyncContext {
                                         "refs/remotes/{}/{}",
                                         self.remote_name, self.stack.trunk
                                     ),
+                                    // Fail instead of clobbering trunk if it moved since the check.
+                                    local_oid,
                                 ])
                                 .current_dir(&self.workdir)
                                 .output()
                                 .context("Failed to fast-forward local trunk ref")?;
 
                             if output.status.success() {
-                                LiveTimer::maybe_finish_timed(update_timer);
+                                if already_upstream {
+                                    LiveTimer::maybe_finish_warn(
+                                        update_timer,
+                                        RESET_ALREADY_UPSTREAM_MSG,
+                                    );
+                                } else {
+                                    LiveTimer::maybe_finish_timed(update_timer);
+                                }
                                 let workdir = self.workdir.clone();
                                 if let Some(ref mut tx) = self.tx {
                                     let trunk_after = resolve_ref_oid(&workdir, &self.stack.trunk);
@@ -945,7 +963,7 @@ impl SyncContext {
                                 self.trunk_update_deferred = true;
                                 LiveTimer::maybe_finish_skipped(
                                     update_timer,
-                                    "couldn't update — run 'stax trunk' to pull",
+                                    "couldn't update — run 'stax trunk', then 'stax sync'",
                                 );
                             }
                         } else {
@@ -953,10 +971,7 @@ impl SyncContext {
                             self.trunk_update_deferred = true;
                             LiveTimer::maybe_finish_skipped(
                                 update_timer,
-                                &format!(
-                                    "local {} has unpushed commits — run 'stax trunk' to sync",
-                                    self.stack.trunk
-                                ),
+                                &diverged_trunk_hint(&self.stack.trunk, &self.remote_trunk_ref),
                             );
                         }
                     }
@@ -965,7 +980,7 @@ impl SyncContext {
                         self.trunk_update_deferred = true;
                         LiveTimer::maybe_finish_skipped(
                             update_timer,
-                            "couldn't resolve ref — run 'stax trunk' to pull",
+                            "couldn't resolve ref — run 'stax trunk', then 'stax sync'",
                         );
                     }
                 }
@@ -1057,10 +1072,37 @@ impl SyncContext {
                 }
             }
         } else if !is_ancestor(dir, &self.stack.trunk, &self.remote_trunk_ref) {
-            LiveTimer::maybe_finish_warn(
-                timer,
-                "diverged (local has commits not on remote; rebase or reset trunk manually)",
-            );
+            if !local_changes_already_on(dir, &self.stack.trunk, &self.remote_trunk_ref) {
+                LiveTimer::maybe_finish_warn(
+                    timer,
+                    &diverged_trunk_hint(&self.stack.trunk, &self.remote_trunk_ref),
+                );
+                return Ok(());
+            }
+            // plan_trunk_move above already backed trunk up (a non-fast-forward always
+            // snapshots). `--keep` refuses instead of overwriting uncommitted changes.
+            let reset_output = Command::new("git")
+                .args(["reset", "--keep", &self.remote_trunk_ref])
+                .current_dir(dir)
+                .output()
+                .context("Failed to reset trunk")?;
+            if reset_output.status.success() {
+                LiveTimer::maybe_finish_warn(timer, RESET_ALREADY_UPSTREAM_MSG);
+                if let Some(ref mut tx) = self.tx {
+                    let trunk_after = resolve_ref_oid(dir, &self.stack.trunk);
+                    tx.record_known_after(&self.stack.trunk.clone(), trunk_after.as_deref());
+                }
+            } else {
+                LiveTimer::maybe_finish_warn(
+                    timer,
+                    "local commits already upstream, but uncommitted changes block the reset",
+                );
+                if !self.quiet && self.verbose {
+                    for line in String::from_utf8_lossy(&reset_output.stderr).lines() {
+                        println!("    {}", line.dimmed());
+                    }
+                }
+            }
         } else {
             // A hard reset discards trunk-worktree changes, so promote the deferred
             // fast-forward entry to a real backup first.
@@ -5409,10 +5451,10 @@ fn render_sync_follow_up(stats: &SyncStats) -> Vec<String> {
     if let Some(trunk) = &stats.trunk_not_updated {
         match trunk.failure {
             TrunkUpdateFailure::Diverged => lines.push(format!(
-                "Next: inspect and reconcile {} with {}",
-                trunk.branch, trunk.remote_ref
+                "Next: reconcile {} with {} ('git pull --rebase' on {})",
+                trunk.branch, trunk.remote_ref, trunk.branch
             )),
-            TrunkUpdateFailure::Other => lines.push("Next: st trunk".to_string()),
+            TrunkUpdateFailure::Other => lines.push("Next: st trunk && st sync".to_string()),
         }
     } else if stats
         .cleanup_skips
@@ -5558,6 +5600,36 @@ pub(super) fn is_ancestor(workdir: &Path, ancestor: &str, descendant: &str) -> b
     )
     .map(|status| status.success())
     .unwrap_or(false)
+}
+
+const RESET_ALREADY_UPSTREAM_MSG: &str =
+    "reset to remote (local commits were already upstream; 'stax undo' restores them)";
+
+fn diverged_trunk_hint(trunk: &str, remote_ref: &str) -> String {
+    format!(
+        "local {trunk} has commits not on {remote_ref} — run 'git pull --rebase' on {trunk} to reconcile"
+    )
+}
+
+/// True when every change on `local` since its merge-base with `remote` is already in
+/// `remote` (merging `local` into `remote` leaves `remote`'s tree unchanged). This catches
+/// local trunk commits that landed upstream as squash merges or cherry-picks, so resetting
+/// trunk to `remote` drops no content. Any git failure returns false.
+pub(super) fn local_changes_already_on(workdir: &Path, local: &str, remote: &str) -> bool {
+    let stdout_line = |args: &[&str]| {
+        crate::git::command::output(workdir, args)
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .next()
+                    .map(|line| line.trim().to_string())
+            })
+            .filter(|line| !line.is_empty())
+    };
+    let merged = stdout_line(&["merge-tree", "--write-tree", "--no-messages", remote, local]);
+    merged.is_some() && merged == stdout_line(&["rev-parse", &format!("{remote}^{{tree}}")])
 }
 
 pub(super) fn count_commits_between(workdir: &Path, base: &str, head: &str) -> Result<usize> {
@@ -5792,7 +5864,9 @@ mod tests {
         assert!(output.contains("main diverged from origin/main"));
         assert!(output.contains("Cleanup skipped for old-auth (dirty worktree)"));
         assert!(output.contains("Checked out main after cleanup (was old-auth)"));
-        assert!(output.contains("Next: inspect and reconcile main with origin/main"));
+        assert!(
+            output.contains("Next: reconcile main with origin/main ('git pull --rebase' on main)")
+        );
         assert!(!output.contains("Next: st trunk"));
         assert_eq!(
             lines
@@ -5870,7 +5944,9 @@ mod tests {
 
         let output = lines.join("\n");
 
-        assert!(output.contains("Next: inspect and reconcile main with origin/main"));
+        assert!(
+            output.contains("Next: reconcile main with origin/main ('git pull --rebase' on main)")
+        );
         assert!(!output.contains(NO_TERMINAL_DELETE_HINT));
         assert_eq!(lines.iter().filter(|l| l.starts_with("Next:")).count(), 1);
     }

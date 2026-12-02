@@ -7022,7 +7022,7 @@ fn test_sync_detects_merged_branch_when_local_trunk_diverged() {
         stdout
     );
     assert!(
-        stdout.contains("Next: inspect and reconcile main with origin/main"),
+        stdout.contains("Next: reconcile main with origin/main"),
         "Expected non-destructive diverged-trunk recovery guidance, got: {}",
         stdout
     );
