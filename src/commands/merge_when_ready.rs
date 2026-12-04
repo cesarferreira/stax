@@ -578,17 +578,6 @@ pub fn run(
             println!("  • Switched to: {}", checkout_after_cleanup.cyan());
         }
 
-        // Send macOS notification
-        crate::notifications::send_desktop_notification(
-            "stax merge --when-ready",
-            &format!(
-                "Merged {} {} into {}",
-                merged_prs.len(),
-                if merged_prs.len() == 1 { "PR" } else { "PRs" },
-                scope.trunk
-            ),
-        );
-
         if !no_sync {
             if !quiet {
                 println!();

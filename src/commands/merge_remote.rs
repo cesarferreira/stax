@@ -491,16 +491,6 @@ pub fn run(
                 }
             }
         }
-
-        crate::notifications::send_desktop_notification(
-            "stax merge --remote",
-            &format!(
-                "Merged {} {} into {}",
-                merged_prs.len(),
-                if merged_prs.len() == 1 { "PR" } else { "PRs" },
-                scope.trunk
-            ),
-        );
     }
 
     if failed_pr.is_none() && !merged_prs.is_empty() && !no_sync && !quiet {

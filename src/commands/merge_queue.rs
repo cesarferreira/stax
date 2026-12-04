@@ -513,16 +513,6 @@ pub fn run(
         println!("  {} #{} {}", "✓".green(), pr, branch);
     }
 
-    crate::notifications::send_desktop_notification(
-        "stax merge --queue",
-        &format!(
-            "Merged {} {} into {}",
-            enqueued.len(),
-            if enqueued.len() == 1 { "PR" } else { "PRs" },
-            trunk
-        ),
-    );
-
     if !no_sync {
         if !quiet {
             println!();
