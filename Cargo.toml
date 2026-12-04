@@ -27,14 +27,20 @@ repository.workspace = true
 # time; one binary links once. Disable auto-discovery so the per-file targets
 # are not also built.
 autotests = false
-# Keep the published crate small (crates.io has a 10 MB limit): exclude the
-# documentation screenshots and the mkdocs `docs/` tree, which are only used by
-# the README/website and are not needed to build or run stax. The embedded
-# `assets/*.wav` alert sounds (see `include_bytes!` in src/notifications.rs) and
-# their license files are intentionally kept.
-exclude = [
-    "assets/*.png",
-    "docs/",
+# Publish an allowlist so repo tooling (docs, screenshots, CI, scripts, agent
+# config) never leaks into the crate. Everything here is needed to build stax:
+# `CHANGELOG.md` and `skills.md` are embedded via `include_str!`, and the
+# `assets/*.wav` alert sounds via `include_bytes!` (kept with their licenses).
+# `tests/` is left out: the suite embeds files from `docs/` via `include_str!`,
+# so it cannot build from the published tarball anyway.
+include = [
+    "src/**",
+    "assets/*.wav",
+    "assets/*.LICENSE.md",
+    "CHANGELOG.md",
+    "skills.md",
+    "README.md",
+    "LICENSE",
 ]
 
 [lib]
