@@ -9,6 +9,7 @@ stax: Rust CLI for stacked Git branches and PRs. Branch metadata lives in git re
 - `src/cli/mod.rs` — command dispatch. Commands that must work outside a repo (`setup`, `auth`, `config`, `doctor`, `web`) are dispatched before `ensure_initialized()`; add new repo-less commands there, or they trigger `init`.
 - `src/commands/stack_palette.rs` — the only stack color source; no per-command palettes.
 - `src/config/default_config.toml` — every config option needs an entry.
+- `Cargo.toml` `include` — the published crate is an allowlist. A new `include_str!`/`include_bytes!` (or any build-time file) outside `src/` must be added there, or `cargo publish` verification fails at release; check with `cargo package --list`.
 - `tests/all_tests.rs` — the single integration test binary (`autotests = false`). Register a new `tests/<name>_tests.rs` with `#[path = "<name>_tests.rs"] mod <name>_tests;` and import helpers with `use crate::common;`. Scope runs by module path (`cargo nextest run <name>_tests::`); `cargo test --test <name>` does not exist.
 
 ## Workflow
