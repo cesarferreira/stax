@@ -4,7 +4,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Paragraph, Wrap},
 };
 
 /// Render the details panel (bottom left)
@@ -29,9 +29,8 @@ pub fn render_details(f: &mut Frame, app: &App, area: Rect) {
         (Color::DarkGray, Style::default().fg(Color::DarkGray))
     };
 
-    let paragraph = Paragraph::new(content).block(
-        Block::default()
-            .borders(Borders::ALL)
+    let paragraph = Paragraph::new(content).wrap(Wrap { trim: false }).block(
+        crate::tui::ui::rounded_block()
             .title(Span::styled(" [2] Summary ", title_style))
             .border_style(Style::default().fg(border_color)),
     );
@@ -62,11 +61,6 @@ fn build_details_content(app: &App, branch: &BranchDisplay) -> Vec<Line<'static>
     lines.push(Line::from(vec![
         Span::styled("Next: ", Style::default().fg(Color::DarkGray)),
         primary_action_span(branch),
-    ]));
-
-    lines.push(Line::from(vec![
-        Span::styled("Actions: ", Style::default().fg(Color::DarkGray)),
-        Span::raw(branch_actions(branch)),
     ]));
 
     if !branch.details_loaded && !branch.is_trunk {
@@ -192,31 +186,6 @@ fn primary_action_span(branch: &BranchDisplay) -> Span<'static> {
     Span::styled(label, Style::default().fg(color))
 }
 
-fn branch_actions(branch: &BranchDisplay) -> String {
-    if !branch.is_current {
-        if branch.pr_number.is_some() {
-            "Enter checkout  •  o open PR".to_string()
-        } else {
-            "Enter checkout".to_string()
-        }
-    } else if branch.is_trunk {
-        "n create branch  •  / search".to_string()
-    } else {
-        let mut actions = vec!["s submit".to_string(), "O reorder".to_string()];
-
-        if branch.needs_restack {
-            actions.insert(0, "r restack".to_string());
-        }
-
-        if branch.pr_number.is_some() {
-            actions.push("o open PR".to_string());
-        }
-
-        actions.push("e rename".to_string());
-        actions.join("  •  ")
-    }
-}
-
 fn remote_summary(branch: &BranchDisplay) -> String {
     if branch.is_trunk {
         "local".to_string()
@@ -326,7 +295,7 @@ pub(crate) fn truncate_middle(text: &str, max_len: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{branch_actions, primary_action_span, remote_summary, truncate, truncate_middle};
+    use super::{primary_action_span, remote_summary, truncate, truncate_middle};
     use crate::tui::app::BranchDisplay;
 
     fn branch() -> BranchDisplay {
@@ -368,13 +337,6 @@ mod tests {
             primary_action_span(&branch).content,
             "Press s to submit and sync the branch"
         );
-    }
-
-    #[test]
-    fn branch_actions_prioritize_restack_when_needed() {
-        let mut branch = branch();
-        branch.needs_restack = true;
-        assert!(branch_actions(&branch).starts_with("r restack"));
     }
 
     #[test]

@@ -10,42 +10,61 @@ stax
 
 ## Features
 
-- Full-height stack tree with PR status, sync indicators, and ahead/behind counts
-- Selected-branch summary with recommended next actions and live CI progress
-- Patch viewer with a compact diffstat header and scrollable body
-- Runtime pane toggles for small terminals (`1` Stack, `2` Summary, `3` Patch), remembered per repo
-- Keyboard-driven checkout, restack, submit, create, rename, delete
-- Reorder mode for reparenting branches
+- Full-height stack tree with ahead/behind counts (matching `st ls`), PR status, sync indicators, and live CI
+- Selected-branch summary with the recommended next action and live CI progress
+- Patch viewer with file banners instead of raw git headers, old/new line numbers, highlighted changed words in edited lines, and `{`/`}` to jump between files
+- Hub for the rest of stax: sync, commit/amend, merge, undo/redo, split, and the PR browser, readiness, board, and worktree dashboards are one key away
+- Command palette (`:`) that fuzzy-finds every action by name; the help overlay (`?`) is generated from the same key table
+- Mouse support: click a branch to select it, click a pane to focus it, scroll the patch or branch list with the wheel
+- Toast notifications for results and errors, and live progress lines while restack/submit run
+- Runtime pane toggles for small terminals (`1` Stack, `2` Summary, `3` Patch), remembered per repo; the footer drops low-priority hints to fit narrow terminals but always keeps `:`, `?`, and `q`
 
 The dashboard renders immediately from local stack data, then fetches live CI for the selected branch in the background. Diffs are loaded lazily and cached under the repo's common `.git/stax` directory, so reopening the TUI can show unchanged branch patches immediately. Pane visibility is also saved there, so `1`/`2`/`3` layouts stick across launches. While checks are running, the stack row shows a completed/total counter and the summary pane expands with pass/fail/running counts plus elapsed/ETA.
 
-The main `st` TUI is focused on stacks and patches. Worktree management lives in the dedicated [`st wt` dashboard](../worktrees/index.md#dashboard).
+Actions that need the full terminal (sync, modify, merge, undo, and the other dashboards) leave the TUI, run the matching `stax` command, and return. Line-oriented commands wait for `Enter` so you can read their output first. If anything run from the dashboard (a restack, a move, or a handed-off command such as sync or merge) leaves a rebase stopped on conflicts, stax asks whether to undo the whole operation (`stax undo`), abort just the rebase (`stax abort`), or exit so you can resolve the conflicts and run `stax continue`.
+
+Mouse capture means plain drag-selection is handled by the TUI; most terminals still select text with `Shift`+drag (`Option`+drag in some macOS terminals).
 
 ## Keybindings
 
 | Key | Action |
 |---|---|
-| `j/k` or `↑/↓` | Navigate branches |
+| `j/k` or `↑/↓` | Navigate branches (scroll when the patch pane is focused) |
 | `Enter` | Checkout branch |
-| `r` | Restack selected branch |
-| `R` (Shift+r) | Restack all branches in stack |
-| `s` | Submit stack |
-| `o` | Open selected branch PR in your browser |
-| `O` (Shift+o) | Enter reorder mode |
+| `[` / `]` | Check out parent / child of the current branch |
+| `g` / `G` | Jump to first / last branch (top / bottom of the patch when focused) |
+| `PgUp` / `PgDn` | Page through the patch or branch list |
+| `{` / `}` | Previous / next file in the patch |
+| `/` | Search / filter branches |
 | `n` | Create branch |
+| `c` | Commit or amend (`st modify`) |
 | `e` | Rename current branch |
 | `d` | Delete branch |
-| `/` | Search / filter branches |
-| `Tab` | Toggle focus between stack and patch panes |
+| `m` | Move branch onto a new parent |
+| `O` (Shift+o) | Enter reorder mode |
+| `x` | Split current branch (`st split`) |
+| `r` | Restack selected branch |
+| `R` (Shift+r) | Restack all branches in stack |
+| `o` | Open selected branch PR in your browser |
+| `s` | Submit stack |
+| `f` | Sync trunk and clean merged branches (`st sync`) |
+| `M` (Shift+m) | Merge stack PRs (`st merge`) |
+| `u` / `U` | Undo / redo the last operation |
+| `p` | PR browser and review (`st pr browse`) |
+| `a` | PR readiness (`st ready`) |
+| `b` | PR / issue board (`st board`) |
+| `w` | Worktree dashboard (`st wt`) |
+| `Tab` | Cycle focus between Stack, Summary, and Patch |
 | `1` / `2` / `3` | Show/hide Stack, Summary, and Patch panes |
-| `?` | Show keybindings |
+| `:` | Command palette |
+| `?` | Show keybindings (scroll with `j/k`, `↑/↓`, `PgUp/PgDn`; any other key closes) |
 | `q`/`Esc` | Quit |
 
 ## Reorder mode
 
 ![Reorder mode](../assets/reordering-stacks.png)
 
-1. Select a branch and press `o`
+1. Select a branch and press `O`
 2. Move with `Shift+↑/↓`
 3. Review previewed reparent operations
 4. Press `Enter` to apply and restack

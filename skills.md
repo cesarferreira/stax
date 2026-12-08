@@ -856,7 +856,7 @@ Symbols:
 
 ## Tips
 
-- Run `stax` with no args to launch the interactive TUI; selected-branch CI hydrates in the background, unchanged branch diffs can be reused from the repo-local TUI cache on reopen, and `1`/`2`/`3` toggle the Stack/Summary/Patch panes for small terminals. Pane visibility is remembered per repo.
+- Run `stax` with no args to launch the interactive TUI; selected-branch CI hydrates in the background, unchanged branch diffs can be reused from the repo-local TUI cache on reopen, and `1`/`2`/`3` toggle the Stack/Summary/Patch panes for small terminals. Pane visibility is remembered per repo. `:` opens a command palette, `?` lists every key, and keys like `f` (sync), `c` (modify), `u` (undo), `p` (PR browser), and `w` (worktrees) hand off to the matching `stax` command and return.
 - Use `stax --help` or `stax <command> --help` for exact flags.
 - Run `stax skills update` to refresh changed skill instructions even when `stax skills list` shows the installed package version as current; byte-identical files are not rewritten.
 - Add global `--trace` to profile instrumented Git subprocesses and total command time; `st --trace rs` times fetch and the remote-head probe separately (their parallel durations can overlap), and splits merged-branch CI-status fetch from local history writes. Use `make benchmark-status` for reproducible cold status scaling fixtures.

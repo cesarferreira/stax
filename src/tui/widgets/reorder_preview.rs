@@ -4,7 +4,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Paragraph, Wrap},
 };
 
 /// Render the reorder preview panel (replaces diff panel in reorder mode)
@@ -17,8 +17,7 @@ pub fn render_reorder_preview(f: &mut Frame, app: &App, area: Rect) {
 
     let paragraph = Paragraph::new(content)
         .block(
-            Block::default()
-                .borders(Borders::ALL)
+            crate::tui::ui::rounded_block()
                 .title(Span::styled(
                     " Restack Preview ",
                     Style::default()
