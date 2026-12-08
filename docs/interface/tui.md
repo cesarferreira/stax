@@ -10,7 +10,7 @@ stax
 
 ## Features
 
-- Full-height stack tree with ahead/behind counts (matching `st ls`), PR status, sync indicators, and live CI
+- Full-width stack tree across the top with ahead/behind counts (matching `st ls`), PR status, sync indicators, and live CI; it is only as tall as the stack (up to 40% of the screen, then it scrolls), with the summary and patch side by side below
 - Selected-branch summary with the recommended next action and live CI progress
 - Patch viewer with file banners instead of raw git headers, old/new line numbers, highlighted changed words in edited lines, and `{`/`}` to jump between files
 - Hub for the rest of stax: sync, commit/amend, merge, undo/redo, split, and the PR browser, readiness, board, and worktree dashboards are one key away
