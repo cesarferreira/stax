@@ -25,7 +25,13 @@ pub(crate) struct DashboardLayout {
     pub status: Rect,
 }
 
-pub(crate) fn dashboard_layout(area: Rect, visibility: PaneVisibility) -> DashboardLayout {
+/// `stack_rows` sizes the stack band: when the patch is shown the stack spans the full width
+/// on top (graph lanes grow sideways, rows rarely fill a tall column) and shrinks to its rows.
+pub(crate) fn dashboard_layout(
+    area: Rect,
+    visibility: PaneVisibility,
+    stack_rows: usize,
+) -> DashboardLayout {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -39,23 +45,16 @@ pub(crate) fn dashboard_layout(area: Rect, visibility: PaneVisibility) -> Dashbo
 
     match (visibility.stack, visibility.summary, visibility.patch) {
         (true, true, true) => {
-            let main_chunks = Layout::default()
+            let [stack, bottom] = stack_band_layout(main, stack_rows);
+            let bottom_chunks = Layout::default()
                 .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
-                .split(main);
-
-            let left_chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Min(8),     // stack
-                    Constraint::Length(10), // branch summary
-                ])
-                .split(main_chunks[0]);
+                .constraints([Constraint::Percentage(35), Constraint::Percentage(65)])
+                .split(bottom);
 
             DashboardLayout {
-                stack: Some(left_chunks[0]),
-                summary: Some(left_chunks[1]),
-                patch: Some(main_chunks[1]),
+                stack: Some(stack),
+                summary: Some(bottom_chunks[0]),
+                patch: Some(bottom_chunks[1]),
                 status,
             }
         }
@@ -69,14 +68,11 @@ pub(crate) fn dashboard_layout(area: Rect, visibility: PaneVisibility) -> Dashbo
             }
         }
         (true, false, true) => {
-            let chunks = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
-                .split(main);
+            let [stack, patch] = stack_band_layout(main, stack_rows);
             DashboardLayout {
-                stack: Some(chunks[0]),
+                stack: Some(stack),
                 summary: None,
-                patch: Some(chunks[1]),
+                patch: Some(patch),
                 status,
             }
         }
@@ -119,6 +115,18 @@ pub(crate) fn dashboard_layout(area: Rect, visibility: PaneVisibility) -> Dashbo
     }
 }
 
+/// Full-width stack band on top, sized to its rows (plus borders) but capped at 40% of the
+/// height so the patch below keeps most of the screen; long stacks scroll inside the band.
+fn stack_band_layout(area: Rect, stack_rows: usize) -> [Rect; 2] {
+    let cap = (area.height * 2 / 5).max(5);
+    let height = (stack_rows.max(1) as u16).saturating_add(2).clamp(5, cap);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(height), Constraint::Min(3)])
+        .split(area);
+    [chunks[0], chunks[1]]
+}
+
 fn stack_summary_layout(area: Rect) -> [Rect; 2] {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -134,7 +142,7 @@ fn stack_summary_layout(area: Rect) -> [Rect; 2] {
 pub fn render(f: &mut Frame, app: &App) {
     let show_reorder_preview = matches!(app.mode, Mode::Reorder)
         || matches!(app.mode, Mode::Confirm(ConfirmAction::ApplyReorder));
-    let layout = dashboard_layout(f.area(), app.pane_visibility);
+    let layout = dashboard_layout(f.area(), app.pane_visibility, app.branches.len());
 
     if let Some(area) = layout.stack {
         render_stack_tree(f, app, area);
@@ -830,31 +838,45 @@ mod tests {
     use ratatui::layout::Rect;
 
     #[test]
-    fn dashboard_layout_places_summary_under_stack() {
-        let layout = dashboard_layout(Rect::new(0, 0, 100, 40), PaneVisibility::default());
+    fn dashboard_layout_puts_full_width_stack_band_above_summary_and_patch() {
+        let layout = dashboard_layout(Rect::new(0, 0, 100, 40), PaneVisibility::default(), 9);
         let stack = layout.stack.expect("stack pane");
         let summary = layout.summary.expect("summary pane");
         let patch = layout.patch.expect("patch pane");
 
-        assert_eq!(stack.x, 0);
-        assert_eq!(summary.x, 0);
-        assert_eq!(summary.y, stack.y + stack.height);
-        assert_eq!(summary.width, stack.width);
-        assert!(patch.x > stack.x);
-        assert_eq!(patch.y, 0);
-        assert_eq!(patch.height, 36);
+        // 9 rows + 2 borders, full width.
+        assert_eq!(stack, Rect::new(0, 0, 100, 11));
+        assert_eq!((summary.x, summary.y), (0, 11));
+        assert_eq!(patch.y, 11);
+        assert_eq!(patch.x, summary.x + summary.width);
+        assert_eq!(patch.x + patch.width, 100);
+        assert_eq!(patch.height, 36 - 11);
     }
 
     #[test]
-    fn dashboard_layout_keeps_reorder_preview_on_right() {
-        let layout = dashboard_layout(Rect::new(0, 0, 100, 40), PaneVisibility::default());
-        let summary = layout.summary.expect("summary pane");
-        let patch = layout.patch.expect("patch pane");
+    fn dashboard_stack_band_is_capped_and_has_a_floor() {
+        let tall = dashboard_layout(Rect::new(0, 0, 100, 40), PaneVisibility::default(), 80);
+        // 40% of the 36-row main area.
+        assert_eq!(tall.stack.expect("stack").height, 14);
 
-        assert_eq!(summary.x, layout.stack.expect("stack pane").x);
-        assert!(patch.x > summary.x);
-        assert_eq!(patch.y, 0);
-        assert_eq!(patch.height, 36);
+        let tiny = dashboard_layout(Rect::new(0, 0, 80, 24), PaneVisibility::default(), 0);
+        assert_eq!(tiny.stack.expect("stack").height, 5);
+        assert!(tiny.patch.expect("patch").height >= 10);
+    }
+
+    #[test]
+    fn dashboard_layout_gives_patch_full_width_without_summary() {
+        let layout = dashboard_layout(
+            Rect::new(0, 0, 100, 40),
+            PaneVisibility {
+                stack: true,
+                summary: false,
+                patch: true,
+            },
+            3,
+        );
+        assert_eq!(layout.stack, Some(Rect::new(0, 0, 100, 5)));
+        assert_eq!(layout.patch, Some(Rect::new(0, 5, 100, 31)));
     }
 
     #[test]
@@ -866,6 +888,7 @@ mod tests {
                 summary: false,
                 patch: false,
             },
+            9,
         );
 
         assert_eq!(layout.stack, Some(Rect::new(0, 0, 100, 36)));
@@ -883,6 +906,7 @@ mod tests {
                 summary: true,
                 patch: false,
             },
+            9,
         );
         let stack = layout.stack.expect("stack pane");
         let summary = layout.summary.expect("summary pane");

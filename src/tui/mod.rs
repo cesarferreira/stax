@@ -639,7 +639,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, area: Rect) {
     if app.mode != Mode::Normal {
         return;
     }
-    let layout = ui::dashboard_layout(area, app.pane_visibility);
+    let layout = ui::dashboard_layout(area, app.pane_visibility, app.branches.len());
     let hit = |rect: Option<Rect>| {
         rect.filter(|r| {
             mouse.column >= r.x
