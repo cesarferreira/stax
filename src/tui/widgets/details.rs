@@ -125,16 +125,17 @@ fn build_details_content(app: &App, branch: &BranchDisplay) -> Vec<Line<'static>
             Style::default().fg(Color::DarkGray),
         )]));
     } else {
-        for commit in branch.commits.iter().take(2) {
+        // Full subjects: the pane wraps them, and the frame clips anything past its height.
+        for commit in branch.commits.iter().take(RECENT_COMMITS) {
             lines.push(Line::from(vec![
                 Span::styled("• ", Style::default().fg(Color::DarkGray)),
-                Span::raw(truncate(commit, 72)),
+                Span::raw(commit.clone()),
             ]));
         }
 
-        if branch.commits.len() > 2 {
+        if branch.commits.len() > RECENT_COMMITS {
             lines.push(Line::from(vec![Span::styled(
-                format!("+{} more commits", branch.commits.len() - 2),
+                format!("+{} more commits", branch.commits.len() - RECENT_COMMITS),
                 Style::default().fg(Color::DarkGray),
             )]));
         }
@@ -260,18 +261,7 @@ fn badge_span(label: &str, show: bool, color: Color) -> Span<'static> {
     }
 }
 
-fn truncate(text: &str, max_len: usize) -> String {
-    if text.chars().count() <= max_len {
-        text.to_string()
-    } else {
-        let mut truncated = text
-            .chars()
-            .take(max_len.saturating_sub(1))
-            .collect::<String>();
-        truncated.push('…');
-        truncated
-    }
-}
+const RECENT_COMMITS: usize = 10;
 
 pub(crate) fn truncate_middle(text: &str, max_len: usize) -> String {
     let chars = text.chars().collect::<Vec<_>>();
@@ -295,7 +285,9 @@ pub(crate) fn truncate_middle(text: &str, max_len: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{primary_action_span, remote_summary, truncate, truncate_middle};
+    use super::{
+        RECENT_COMMITS, build_details_content, primary_action_span, remote_summary, truncate_middle,
+    };
     use crate::tui::app::BranchDisplay;
 
     fn branch() -> BranchDisplay {
@@ -349,8 +341,26 @@ mod tests {
     }
 
     #[test]
-    fn truncate_adds_ellipsis() {
-        assert_eq!(truncate("abcdefghijklmnopqrstuvwxyz", 10), "abcdefghi…");
+    fn recent_commits_show_full_subjects_up_to_the_limit() {
+        use crate::tui::app::tests::{minimal_app, test_repo};
+        let (_dir, repo) = test_repo();
+        let long = "fix(tui): settle stopped rebases from any handed-off command and tighten input handling";
+        let mut branch = branch();
+        branch.commits = std::iter::once(long.to_string())
+            .chain((0..RECENT_COMMITS + 1).map(|i| format!("commit {i}")))
+            .collect();
+        let app = minimal_app(repo, vec![branch.clone()]);
+
+        let text: Vec<String> = build_details_content(&app, &branch)
+            .iter()
+            .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(text.iter().any(|l| l == &format!("• {long}")));
+        assert_eq!(
+            text.iter().filter(|l| l.starts_with("• ")).count(),
+            RECENT_COMMITS
+        );
+        assert_eq!(text.last().map(String::as_str), Some("+2 more commits"));
     }
 
     #[test]
