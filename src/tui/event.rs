@@ -114,6 +114,16 @@ impl KeyAction {
             }
         }
 
+        // Ctrl/Alt chords (Ctrl+U, Ctrl+F, ...) must not fire the plain letter's action.
+        if context == KeyContext::Normal
+            && key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char(_))
+        {
+            return KeyAction::None;
+        }
+
         match key.code {
             // Navigation
             KeyCode::Up => KeyAction::Up,

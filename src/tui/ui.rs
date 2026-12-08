@@ -182,12 +182,10 @@ fn render_toast(f: &mut Frame, message: &str) {
     let width = (text_width + 4).min(max_width);
     let inner = width.saturating_sub(4).max(1);
     let height = (text_width.div_ceil(inner)).clamp(1, 4) + 2;
-    let rect = Rect::new(
-        area.width.saturating_sub(width + 2),
-        1,
-        width,
-        height.min(area.height),
-    );
+    let rect = Rect::new(area.width.saturating_sub(width + 2), 1, width, height).intersection(area);
+    if rect.is_empty() {
+        return;
+    }
     let paragraph = Paragraph::new(Line::from(Span::styled(
         message.to_string(),
         Style::default().fg(color).add_modifier(Modifier::BOLD),
@@ -397,13 +395,7 @@ fn help_sections() -> Vec<Vec<Line<'static>>> {
         .map(|section| {
             let mut lines = vec![heading(section.title())];
             for binding in BINDINGS.iter().filter(|b| b.section == *section) {
-                // Palette-only actions have no key of their own.
-                let key = if binding.key.is_empty() {
-                    "·"
-                } else {
-                    binding.key
-                };
-                lines.push(entry(key, binding.label));
+                lines.push(entry(binding.key, binding.label));
             }
             lines.push(Line::from(""));
             lines
@@ -419,11 +411,6 @@ fn help_sections() -> Vec<Vec<Line<'static>>> {
         heading("Mouse"),
         entry("Click", "Select branch / focus pane"),
         entry("Wheel", "Scroll patch or branches"),
-        Line::from(""),
-        Line::from(Span::styled(
-            "  · = run from the : palette",
-            Style::default().fg(Color::DarkGray),
-        )),
     ]);
     sections
 }

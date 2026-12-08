@@ -13,7 +13,6 @@ pub enum StaxCommand {
     Redo,
     Modify,
     Merge,
-    Continue,
     Abort,
     Ready,
     Board,
@@ -30,7 +29,6 @@ impl StaxCommand {
             Self::Redo => &["redo"],
             Self::Modify => &["modify"],
             Self::Merge => &["merge"],
-            Self::Continue => &["continue"],
             Self::Abort => &["abort"],
             Self::Ready => &["ready"],
             Self::Board => &["board"],
@@ -85,7 +83,7 @@ impl Section {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Binding {
-    /// Label shown in help and the palette (empty when palette-only).
+    /// Label shown in help and the palette.
     pub key: &'static str,
     /// Character that triggers the binding in normal mode.
     pub ch: Option<char>,
@@ -256,20 +254,6 @@ pub const BINDINGS: &[Binding] = &[
         S::Stack,
     ),
     bind("U", Some('U'), A::Run(C::Redo), "Redo last undo", S::Stack),
-    bind(
-        "",
-        None,
-        A::Run(C::Continue),
-        "Continue after conflicts",
-        S::Stack,
-    ),
-    bind(
-        "",
-        None,
-        A::Run(C::Abort),
-        "Abort in-progress rebase",
-        S::Stack,
-    ),
     bind(
         "p",
         Some('p'),

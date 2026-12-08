@@ -21,7 +21,7 @@ stax
 
 The dashboard renders immediately from local stack data, then fetches live CI for the selected branch in the background. Diffs are loaded lazily and cached under the repo's common `.git/stax` directory, so reopening the TUI can show unchanged branch patches immediately. Pane visibility is also saved there, so `1`/`2`/`3` layouts stick across launches. While checks are running, the stack row shows a completed/total counter and the summary pane expands with pass/fail/running counts plus elapsed/ETA.
 
-Actions that need the full terminal (sync, modify, merge, undo, and the other dashboards) leave the TUI, run the matching `stax` command, and return. Line-oriented commands wait for `Enter` so you can read their output first. If a restack or move stops on conflicts, stax offers to run `stax undo` before returning; decline to resolve the conflicts by hand and finish with `stax continue`.
+Actions that need the full terminal (sync, modify, merge, undo, and the other dashboards) leave the TUI, run the matching `stax` command, and return. Line-oriented commands wait for `Enter` so you can read their output first. If anything run from the dashboard (a restack, a move, or a handed-off command such as sync or merge) leaves a rebase stopped on conflicts, stax asks whether to undo the whole operation (`stax undo`), abort just the rebase (`stax abort`), or exit so you can resolve the conflicts and run `stax continue`.
 
 Mouse capture means plain drag-selection is handled by the TUI; most terminals still select text with `Shift`+drag (`Option`+drag in some macOS terminals).
 
@@ -56,8 +56,8 @@ Mouse capture means plain drag-selection is handled by the TUI; most terminals s
 | `w` | Worktree dashboard (`st wt`) |
 | `Tab` | Cycle focus between Stack, Summary, and Patch |
 | `1` / `2` / `3` | Show/hide Stack, Summary, and Patch panes |
-| `:` | Command palette (also runs `continue` and `abort`) |
-| `?` | Show keybindings |
+| `:` | Command palette |
+| `?` | Show keybindings (scroll with `j/k`, `↑/↓`, `PgUp/PgDn`; any other key closes) |
 | `q`/`Esc` | Quit |
 
 ## Reorder mode

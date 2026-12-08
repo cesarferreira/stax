@@ -118,10 +118,11 @@ pub fn run() -> Result<()> {
             TuiOutcome::Command(command) => {
                 preferred_selection = command.preferred_selection.clone();
                 result = execute_pending_command(&command)?;
-                if result.offer_undo {
-                    // Mid-rebase the dashboard cannot load (detached HEAD), so ask here.
-                    match offer_conflict_undo(&result)? {
-                        Some(undo_result) => result = undo_result,
+                // Any operation or handed-off command can stop mid-rebase. The dashboard
+                // cannot load on that detached HEAD, so settle it here before returning.
+                while needs_rebase_prompt(&result, current_rebase_in_progress()) {
+                    match resolve_stopped_rebase(&result)? {
+                        Some(next) => result = next,
                         None => return Ok(()),
                     }
                 }
@@ -130,21 +131,45 @@ pub fn run() -> Result<()> {
     }
 }
 
-/// Returns the undo result to show, or `None` when the user keeps the conflict to resolve.
-fn offer_conflict_undo(result: &CommandResult) -> Result<Option<CommandResult>> {
+fn needs_rebase_prompt(result: &CommandResult, rebase_in_progress: bool) -> bool {
+    result.offer_undo || rebase_in_progress
+}
+
+fn current_rebase_in_progress() -> bool {
+    GitRepo::open()
+        .ok()
+        .and_then(|repo| repo.rebase_in_progress().ok())
+        .unwrap_or(false)
+}
+
+/// Offers undo/abort for a stopped rebase. Returns the result to show next, or
+/// `None` when the user leaves the dashboard to resolve conflicts by hand.
+fn resolve_stopped_rebase(result: &CommandResult) -> Result<Option<CommandResult>> {
     if let Some(message) = &result.message {
         eprintln!("{message}");
     }
-    let undo = dialoguer::Confirm::with_theme(&dialoguer::theme::ColorfulTheme::default())
-        .with_prompt("Undo the whole operation with `stax undo`?")
-        .default(false)
-        .interact()
-        .unwrap_or(false);
-    if undo {
-        return run_stax_command(StaxCommand::Undo).map(Some);
+    eprintln!("A rebase stopped on conflicts.");
+    let choice = dialoguer::Select::with_theme(&dialoguer::theme::ColorfulTheme::default())
+        .with_prompt("What now?")
+        .items([
+            "Undo the whole operation (stax undo)",
+            "Abort just the rebase (stax abort)",
+            "Exit and resolve the conflicts by hand",
+        ])
+        .default(2)
+        .interact_opt()
+        .ok()
+        .flatten();
+    match choice {
+        Some(0) => run_stax_command(StaxCommand::Undo).map(Some),
+        Some(1) => run_stax_command(StaxCommand::Abort).map(Some),
+        _ => {
+            eprintln!(
+                "Resolve the conflicts, `git add` them, then run `stax continue` (or `stax abort`)."
+            );
+            Ok(None)
+        }
     }
-    eprintln!("Resolve the conflicts, `git add` them, then run `stax continue` (or `stax abort`).");
-    Ok(None)
 }
 
 enum TuiOutcome {
@@ -567,10 +592,12 @@ fn handle_help_action(app: &mut App, action: KeyAction) {
     match action {
         KeyAction::Up | KeyAction::Char('k') => app.help_scroll = app.help_scroll.saturating_sub(1),
         KeyAction::Down | KeyAction::Char('j') => {
-            app.help_scroll = (app.help_scroll + 1).min(ui::help_line_count())
+            app.help_scroll = (app.help_scroll + 1).min(ui::help_line_count().saturating_sub(1))
         }
         KeyAction::PageUp => app.help_scroll = app.help_scroll.saturating_sub(10),
-        KeyAction::PageDown => app.help_scroll = (app.help_scroll + 10).min(ui::help_line_count()),
+        KeyAction::PageDown => {
+            app.help_scroll = (app.help_scroll + 10).min(ui::help_line_count().saturating_sub(1))
+        }
         _ => app.mode = Mode::Normal,
     }
 }
@@ -647,8 +674,10 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, area: Rect) {
                 app.focused_pane = FocusedPane::Stack;
                 // Row 0 is the border; the list starts at the frame's scroll offset.
                 if mouse.row > rect.y && mouse.row < rect.y + rect.height - 1 {
-                    let row = (mouse.row - rect.y - 1) as usize;
-                    app.select_index(app.stack_list_offset.get() + row);
+                    let index = app.stack_list_offset.get() + (mouse.row - rect.y - 1) as usize;
+                    if index < app.branches.len() {
+                        app.select_index(index);
+                    }
                 }
             } else if patch.is_some() {
                 app.focused_pane = FocusedPane::Diff;
@@ -954,7 +983,7 @@ fn run_stax_command(command: StaxCommand) -> Result<CommandResult> {
         Ok(status) if status.success() => format!("✓ {label} finished"),
         Ok(status) => match status.code() {
             Some(code) => format!("✗ {label} exited with status {code}"),
-            None => format!("✗ {label} was interrupted"),
+            None => format!("✗ {label} was killed by a signal"),
         },
         Err(error) => format!("✗ could not run {label}: {error}"),
     };
@@ -1243,6 +1272,28 @@ mod tests {
         handle_mouse(&mut app, mouse(MouseEventKind::ScrollUp, 80, 10), area);
         assert_eq!(app.diff_scroll, 0);
 
+        // Clicks map through the list's scroll offset; empty space below the list is ignored.
+        app.stack_list_offset.set(1);
+        handle_mouse(
+            &mut app,
+            mouse(MouseEventKind::Down(MouseButton::Left), 5, 2),
+            area,
+        );
+        assert_eq!(app.selected_index, 2);
+        app.stack_list_offset.set(0);
+        handle_mouse(
+            &mut app,
+            mouse(MouseEventKind::Down(MouseButton::Left), 5, 10),
+            area,
+        );
+        assert_eq!(app.selected_index, 2);
+        handle_mouse(
+            &mut app,
+            mouse(MouseEventKind::Down(MouseButton::Left), 5, 2),
+            area,
+        );
+        assert_eq!(app.selected_index, 1);
+
         // Mouse is ignored while a modal owns input.
         app.mode = Mode::Help;
         handle_mouse(
@@ -1251,6 +1302,39 @@ mod tests {
             area,
         );
         assert_eq!(app.selected_index, 1);
+    }
+
+    #[test]
+    fn stopped_rebase_prompt_covers_operations_and_handed_off_commands() {
+        let quiet = super::CommandResult::default();
+        let conflicted_operation = super::CommandResult {
+            message: None,
+            offer_undo: true,
+        };
+        assert!(!super::needs_rebase_prompt(&quiet, false));
+        // e.g. `stax sync` run from `f` left a rebase behind.
+        assert!(super::needs_rebase_prompt(&quiet, true));
+        assert!(super::needs_rebase_prompt(&conflicted_operation, false));
+    }
+
+    #[test]
+    fn modified_letters_do_not_trigger_actions() {
+        use super::event::KeyContext;
+        let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(
+            KeyAction::from_key(ctrl_u, KeyContext::Normal),
+            KeyAction::None
+        );
+        let alt_f = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT);
+        assert_eq!(
+            KeyAction::from_key(alt_f, KeyContext::Normal),
+            KeyAction::None
+        );
+        let shift_m = KeyEvent::new(KeyCode::Char('M'), KeyModifiers::SHIFT);
+        assert_eq!(
+            KeyAction::from_key(shift_m, KeyContext::Normal),
+            KeyAction::Char('M')
+        );
     }
 
     #[test]

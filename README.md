@@ -92,7 +92,7 @@ Once `auth-api` merges, run `st refresh` from each remaining branch to rebase it
 
 ## Beyond the basics
 
-Run `st` to browse branches, diffs, and CI and to run every stack action from a command palette in the [terminal UI](docs/interface/tui.md), or run `st web` for the [local browser workspace](docs/interface/web.md).
+Run `st` to browse branches, diffs, and CI and to run common stack actions from a command palette in the [terminal UI](docs/interface/tui.md), or run `st web` for the [local browser workspace](docs/interface/web.md).
 
 ![stax terminal interface showing the branch stack, summary, and diff](assets/tui.png)
 

@@ -146,6 +146,8 @@ impl PatchView {
 
 fn file_path(rest: &str) -> &str {
     // "a/old b/new": take the new side. Quoted or spaced paths fall back to the raw text.
+    // shortcut: assumes git's default a/ b/ prefixes; with diff.noprefix or diff.mnemonicPrefix
+    // the banner shows the raw pair. Pin --src-prefix/--dst-prefix in the diff loader if that bites.
     rest.rsplit_once(" b/").map_or(rest, |(_, new)| new)
 }
 
