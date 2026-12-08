@@ -5,8 +5,11 @@ use crate::application::{
 use crate::cache::{TuiPaneVisibilityState, TuiStateCache};
 use crate::engine::{Stack, StackSnapshot, build_parent_candidates};
 use crate::git::GitRepo;
+use crate::tui::keymap::StaxCommand;
+use crate::tui::patch::PatchView;
 use anyhow::Result;
 use chrono::Utc;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -243,6 +246,8 @@ pub enum Mode {
     /// (`gt move` equivalent). Parallel to `Search` — chars type into the
     /// query, Enter confirms, Esc cancels.
     MovePicker,
+    /// Fuzzy action list built from the key table.
+    Palette,
 }
 
 /// Actions that require text input
@@ -306,6 +311,7 @@ pub struct PendingCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingAction {
     Operation(OperationRequest),
+    Run(StaxCommand),
 }
 
 /// Main application state
@@ -343,6 +349,14 @@ pub struct App {
     pub move_picker_query: String,
     /// Index into the filtered view (see `move_picker_filtered_indices`).
     pub move_picker_selected: usize,
+    pub palette_query: String,
+    pub palette_selected: usize,
+    pub help_scroll: usize,
+    /// Display rows derived from `selected_diff`.
+    pub patch: PatchView,
+    /// First visible stack row and patch height from the last frame, for mouse hit-testing and paging.
+    pub stack_list_offset: Cell<usize>,
+    pub patch_viewport_height: Cell<usize>,
     diff_cache: HashMap<String, BranchDiff>,
     ci_states: HashMap<String, BranchCiState>,
     ci_loader: Option<Receiver<CiUpdate>>,
@@ -404,6 +418,12 @@ impl App {
             move_picker_candidates: Vec::new(),
             move_picker_query: String::new(),
             move_picker_selected: 0,
+            palette_query: String::new(),
+            palette_selected: 0,
+            help_scroll: 0,
+            patch: PatchView::default(),
+            stack_list_offset: Cell::new(0),
+            patch_viewport_height: Cell::new(20),
             diff_cache: HashMap::new(),
             ci_states: HashMap::new(),
             ci_loader: None,
@@ -624,6 +644,7 @@ impl App {
     pub fn queue_diff_refresh_for_selected(&mut self) {
         self.selected_diff.clear();
         self.diff_stat.clear();
+        self.patch = PatchView::default();
         self.diff_scroll = 0;
 
         let (branch_name, parent_name) = match self.selected_branch() {
@@ -636,15 +657,14 @@ impl App {
 
         let request = DiffRequest::new(branch_name, parent_name);
         if let Some(cached) = self.diff_cache.get(&request.key) {
-            self.diff_stat = cached.stat.clone();
-            self.selected_diff = cached.lines.clone();
+            let (stat, lines) = (cached.stat.clone(), cached.lines.clone());
+            self.set_selected_diff(stat, lines);
             return;
         }
 
         if let Ok(Some(cached)) = self.session.cached_diff(&request.branch, &request.parent) {
             self.diff_cache.insert(request.key.clone(), cached.clone());
-            self.diff_stat = cached.stat;
-            self.selected_diff = cached.lines;
+            self.set_selected_diff(cached.stat, cached.lines);
             return;
         }
 
@@ -669,9 +689,77 @@ impl App {
         Some(DiffRequest::new(branch.name.clone(), parent.clone()))
     }
 
-    /// Calculate total scrollable lines in diff view (stats header + diff content)
+    fn set_selected_diff(&mut self, stat: Vec<DiffStatLine>, lines: Vec<DiffLine>) {
+        self.patch = PatchView::build(&lines);
+        self.diff_stat = stat;
+        self.selected_diff = lines;
+    }
+
+    /// Total scrollable rows in the patch view.
     pub fn total_diff_lines(&self) -> usize {
-        self.selected_diff.len()
+        self.patch.rows.len()
+    }
+
+    pub fn scroll_diff_by(&mut self, delta: isize) {
+        let max = self.total_diff_lines().saturating_sub(1);
+        self.diff_scroll = self.diff_scroll.saturating_add_signed(delta).min(max);
+    }
+
+    pub fn jump_file(&mut self, forward: bool) {
+        let target = if forward {
+            self.patch.next_file_row(self.diff_scroll)
+        } else {
+            self.patch.prev_file_row(self.diff_scroll)
+        };
+        match target {
+            Some(row) => self.diff_scroll = row,
+            None => self.set_status(if forward { "Last file" } else { "First file" }),
+        }
+    }
+
+    fn visible_len(&self) -> usize {
+        if self.mode == Mode::Search {
+            self.filtered_indices.len()
+        } else {
+            self.branches.len()
+        }
+    }
+
+    /// Select a row in the visible (possibly filtered) list.
+    pub fn select_index(&mut self, index: usize) {
+        let len = self.visible_len();
+        if len == 0 {
+            return;
+        }
+        let index = index.min(len - 1);
+        if index != self.selected_index {
+            self.selected_index = index;
+            self.queue_diff_refresh_for_selected();
+            self.queue_ci_refresh_for_selected();
+        }
+    }
+
+    pub fn parent_of_current(&self) -> Option<String> {
+        self.branches
+            .iter()
+            .find(|b| b.is_current)
+            .and_then(|b| b.parent.clone())
+    }
+
+    pub fn children_of_current(&self) -> Vec<String> {
+        self.branches
+            .iter()
+            .filter(|b| b.parent.as_deref() == Some(self.current_branch.as_str()))
+            .map(|b| b.name.clone())
+            .collect()
+    }
+
+    pub fn queue_stax_command(&mut self, command: StaxCommand) {
+        self.pending_command = Some(PendingCommand {
+            action: PendingAction::Run(command),
+            preferred_selection: None,
+        });
+        self.should_quit = true;
     }
 
     pub fn toggle_pane_visibility(&mut self, pane: TuiPane) {
@@ -757,10 +845,19 @@ impl App {
         self.should_quit = true;
     }
 
-    /// Clear status message if it's been shown long enough
+    /// Clear status message if it's been shown long enough; results and errors linger longer.
     pub fn clear_stale_status(&mut self) {
+        let lifetime = match self
+            .status_message
+            .as_deref()
+            .and_then(|m| m.chars().next())
+        {
+            Some('✗') => 10,
+            Some('✓') => 5,
+            _ => 2,
+        };
         if let Some(set_at) = self.status_set_at
-            && set_at.elapsed().as_secs() >= 2
+            && set_at.elapsed().as_secs() >= lifetime
         {
             self.status_message = None;
             self.status_set_at = None;
@@ -994,8 +1091,7 @@ impl App {
             DiffUpdate::Loaded { request, diff } => {
                 self.diff_cache.insert(request.key.clone(), diff.clone());
                 if self.selected_diff_request().as_ref() == Some(&request) {
-                    self.diff_stat = diff.stat;
-                    self.selected_diff = diff.lines;
+                    self.set_selected_diff(diff.stat, diff.lines);
                     self.diff_scroll = 0;
                 }
                 request
@@ -1478,7 +1574,7 @@ fn spawn_ci_loader(session: RepositorySession, branch: String) -> Receiver<CiUpd
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         App, BranchCiState, BranchDetailsUpdate, BranchDisplay, CiUpdate, DiffRequest, DiffUpdate,
         FocusedPane, Mode, PaneVisibility, TuiPane, TuiPaneVisibilityState, live_ci_summary_text,
@@ -1516,7 +1612,7 @@ mod tests {
         );
     }
 
-    fn test_repo() -> (TempDir, GitRepo) {
+    pub(crate) fn test_repo() -> (TempDir, GitRepo) {
         let tempdir = TempDir::new().expect("temp repo");
         let path = tempdir.path();
         run_git(path, &["init", "-b", "main"]);
@@ -1531,7 +1627,11 @@ mod tests {
         (tempdir, repo)
     }
 
-    fn skeleton_branch(name: &str, parent: Option<&str>, is_current: bool) -> BranchDisplay {
+    pub(crate) fn skeleton_branch(
+        name: &str,
+        parent: Option<&str>,
+        is_current: bool,
+    ) -> BranchDisplay {
         BranchDisplay {
             name: name.to_string(),
             parent: parent.map(str::to_string),
@@ -1553,7 +1653,7 @@ mod tests {
         }
     }
 
-    fn minimal_app(repo: GitRepo, branches: Vec<BranchDisplay>) -> App {
+    pub(crate) fn minimal_app(repo: GitRepo, branches: Vec<BranchDisplay>) -> App {
         let session = RepositorySession::open(repo.workdir().expect("workdir"))
             .expect("open repository session");
         let diff_cache_dir = repo.common_git_dir().expect("common git dir");
@@ -1586,6 +1686,12 @@ mod tests {
             move_picker_candidates: Vec::new(),
             move_picker_query: String::new(),
             move_picker_selected: 0,
+            palette_query: String::new(),
+            palette_selected: 0,
+            help_scroll: 0,
+            patch: crate::tui::patch::PatchView::default(),
+            stack_list_offset: std::cell::Cell::new(0),
+            patch_viewport_height: std::cell::Cell::new(20),
             diff_cache: Default::default(),
             ci_states: Default::default(),
             ci_loader: None,

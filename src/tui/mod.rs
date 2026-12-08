@@ -1,6 +1,8 @@
 mod app;
 pub mod board;
 mod event;
+mod keymap;
+mod patch;
 pub mod pr_browse;
 pub mod ready;
 pub mod split;
@@ -13,20 +15,24 @@ use app::{
     App, ConfirmAction, FocusedPane, InputAction, Mode, PendingAction, PendingCommand, TuiPane,
 };
 use event::{KeyAction, KeyContext, poll_event};
+use keymap::StaxCommand;
 
 use crate::application::{
-    OperationEvent, OperationOutcome, OperationReporter, OperationRequest, OperationStage,
-    PullRequestMode, RestackScope, execute_repository_operation,
+    OperationErrorKind, OperationEvent, OperationOutcome, OperationReporter, OperationRequest,
+    OperationStage, PullRequestMode, RestackScope, execute_repository_operation,
 };
 use crate::commands::open::{browser_open_failed_message, try_open_url_in_browser};
 use crate::git::GitRepo;
 use anyhow::Result;
 use crossterm::{
-    event::{Event, KeyCode, KeyEvent, KeyModifiers},
+    event::{
+        DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
+        MouseButton, MouseEvent, MouseEventKind,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use ratatui::{Terminal, backend::CrosstermBackend};
+use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
 use std::io;
 use std::io::Write;
 use std::time::Duration;
@@ -68,21 +74,77 @@ impl OperationReporter for TuiOperationReporter<'_> {
     }
 }
 
+/// Prints operation progress on stderr while the dashboard is suspended, so
+/// long restacks and submits show what they are doing instead of a frozen screen.
+struct ProgressPrinter<'a> {
+    inner: TuiOperationReporter<'a>,
+    started: std::time::Instant,
+}
+
+impl OperationReporter for ProgressPrinter<'_> {
+    fn report(&mut self, event: OperationEvent) {
+        if let OperationEvent::Progress(progress) = &event {
+            let count = progress
+                .total
+                .map(|total| format!(" ({}/{})", progress.completed, total))
+                .unwrap_or_default();
+            eprintln!(
+                "  › {}{}  {:.1}s",
+                progress.message,
+                count,
+                self.started.elapsed().as_secs_f32()
+            );
+        }
+        self.inner.report(event);
+    }
+}
+
+/// What the dashboard shows when it comes back after running a command.
+#[derive(Debug, Default)]
+struct CommandResult {
+    message: Option<String>,
+    offer_undo: bool,
+}
+
 /// Run the TUI
 pub fn run() -> Result<()> {
-    let mut status_message = None;
+    let mut result = CommandResult::default();
     let mut preferred_selection = None;
 
     loop {
-        let outcome = run_once(status_message.take(), preferred_selection.take())?;
+        let outcome = run_once(std::mem::take(&mut result), preferred_selection.take())?;
         match outcome {
             TuiOutcome::Quit => return Ok(()),
             TuiOutcome::Command(command) => {
                 preferred_selection = command.preferred_selection.clone();
-                status_message = execute_pending_command(&command)?;
+                result = execute_pending_command(&command)?;
+                if result.offer_undo {
+                    // Mid-rebase the dashboard cannot load (detached HEAD), so ask here.
+                    match offer_conflict_undo(&result)? {
+                        Some(undo_result) => result = undo_result,
+                        None => return Ok(()),
+                    }
+                }
             }
         }
     }
+}
+
+/// Returns the undo result to show, or `None` when the user keeps the conflict to resolve.
+fn offer_conflict_undo(result: &CommandResult) -> Result<Option<CommandResult>> {
+    if let Some(message) = &result.message {
+        eprintln!("{message}");
+    }
+    let undo = dialoguer::Confirm::with_theme(&dialoguer::theme::ColorfulTheme::default())
+        .with_prompt("Undo the whole operation with `stax undo`?")
+        .default(false)
+        .interact()
+        .unwrap_or(false);
+    if undo {
+        return run_stax_command(StaxCommand::Undo).map(Some);
+    }
+    eprintln!("Resolve the conflicts, `git add` them, then run `stax continue` (or `stax abort`).");
+    Ok(None)
 }
 
 enum TuiOutcome {
@@ -90,23 +152,24 @@ enum TuiOutcome {
     Command(PendingCommand),
 }
 
-fn run_once(
-    initial_status: Option<String>,
-    preferred_selection: Option<String>,
-) -> Result<TuiOutcome> {
+fn run_once(previous: CommandResult, preferred_selection: Option<String>) -> Result<TuiOutcome> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     // Create app state
-    let result = App::new(initial_status, preferred_selection)
+    let result = App::new(previous.message, preferred_selection)
         .and_then(|mut app| run_app(&mut terminal, &mut app));
 
     // Restore terminal
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    )?;
     terminal.show_cursor()?;
 
     result
@@ -130,7 +193,12 @@ fn run_app(
         terminal.draw(|f| ui::render(f, app))?;
 
         // Handle events
-        if let Some(Event::Key(key)) = poll_event(Duration::from_millis(100))? {
+        let event = poll_event(Duration::from_millis(100))?;
+        if let Some(Event::Mouse(mouse)) = event {
+            let size = terminal.size()?;
+            handle_mouse(app, mouse, Rect::new(0, 0, size.width, size.height));
+        }
+        if let Some(Event::Key(key)) = event {
             log_key_event(app, &key);
             match &app.mode {
                 Mode::Input(input_action) => {
@@ -143,6 +211,9 @@ fn run_app(
                 Mode::MovePicker => {
                     handle_move_picker_key(app, key)?;
                 }
+                Mode::Palette => {
+                    handle_palette_key(app, key)?;
+                }
                 _ => {
                     let context = match app.mode {
                         Mode::Normal => KeyContext::Normal,
@@ -151,7 +222,7 @@ fn run_app(
                         Mode::Confirm(_) => KeyContext::Confirm,
                         Mode::Input(_) => KeyContext::Input,
                         Mode::Reorder => KeyContext::Reorder,
-                        Mode::MovePicker => KeyContext::MovePicker,
+                        Mode::MovePicker | Mode::Palette => KeyContext::MovePicker,
                     };
                     let action = KeyAction::from_key(key, context);
                     handle_action(app, action)?;
@@ -185,9 +256,8 @@ fn handle_action(app: &mut App, action: KeyAction) -> Result<()> {
             handle_input_action(app, action, &input_action)?;
         }
         Mode::Reorder => handle_reorder_action(app, action)?,
-        // MovePicker is only reached here for actions that couldn't be
-        // handled by `handle_move_picker_key` — currently none.
-        Mode::MovePicker => {}
+        // MovePicker and Palette own their keys in dedicated handlers.
+        Mode::MovePicker | Mode::Palette => {}
     }
     Ok(())
 }
@@ -196,52 +266,77 @@ fn handle_action(app: &mut App, action: KeyAction) -> Result<()> {
 fn handle_normal_action(app: &mut App, action: KeyAction) -> Result<()> {
     match action {
         KeyAction::Char(c) => {
-            let mapped = match c {
-                'k' => Some(KeyAction::Up),
-                'j' => Some(KeyAction::Down),
-                'r' => Some(KeyAction::Restack),
-                'R' => Some(KeyAction::RestackAll),
-                's' => Some(KeyAction::Submit),
-                'o' => Some(KeyAction::OpenPr),
-                'n' => Some(KeyAction::NewBranch),
-                'd' => Some(KeyAction::Delete),
-                'e' => Some(KeyAction::Rename),
-                '/' => Some(KeyAction::Search),
-                '?' => Some(KeyAction::Help),
-                'q' => Some(KeyAction::Quit),
-                'O' => Some(KeyAction::ReorderMode),
-                'm' => Some(KeyAction::MovePicker),
-                '1' => Some(KeyAction::ToggleStackPane),
-                '2' => Some(KeyAction::ToggleSummaryPane),
-                '3' => Some(KeyAction::TogglePatchPane),
-                _ => None,
-            };
-
-            if let Some(mapped_action) = mapped {
-                return handle_normal_action(app, mapped_action);
+            if let Some(binding) = keymap::binding_for_char(c) {
+                return handle_normal_action(app, binding.action);
             }
         }
         KeyAction::Tab => app.focus_next_visible_pane(),
+        KeyAction::PageUp | KeyAction::PageDown => {
+            let page = app.patch_viewport_height.get().max(1) as isize;
+            let delta = if action == KeyAction::PageUp {
+                -page
+            } else {
+                page
+            };
+            if app.focused_pane == FocusedPane::Diff {
+                app.scroll_diff_by(delta);
+            } else {
+                let target = app.selected_index as isize + delta.signum() * 10;
+                app.select_index(target.max(0) as usize);
+            }
+        }
+        KeyAction::Top | KeyAction::Bottom => {
+            let top = action == KeyAction::Top;
+            if app.focused_pane == FocusedPane::Diff {
+                app.diff_scroll = if top {
+                    0
+                } else {
+                    app.total_diff_lines().saturating_sub(1)
+                };
+            } else {
+                app.select_index(if top { 0 } else { usize::MAX });
+            }
+        }
+        KeyAction::NextFile => app.jump_file(true),
+        KeyAction::PrevFile => app.jump_file(false),
+        KeyAction::CheckoutParent => match app.parent_of_current() {
+            Some(parent) => queue_operation(app, OperationRequest::Checkout { branch: parent }),
+            None => app.set_status("Already at the bottom of the stack"),
+        },
+        KeyAction::CheckoutChild => {
+            let children = app.children_of_current();
+            match children.as_slice() {
+                [] => app.set_status("Already at the top of the stack"),
+                [child] => {
+                    let branch = child.clone();
+                    queue_operation(app, OperationRequest::Checkout { branch });
+                }
+                [first, ..] => {
+                    let first = first.clone();
+                    app.select_branch(&first);
+                    app.set_status(format!(
+                        "{} child branches — pick one and press Enter",
+                        children.len()
+                    ));
+                }
+            }
+        }
+        KeyAction::Palette => {
+            app.palette_query.clear();
+            app.palette_selected = 0;
+            app.mode = Mode::Palette;
+        }
+        KeyAction::Run(command) => app.queue_stax_command(command),
         KeyAction::ToggleStackPane => app.toggle_pane_visibility(TuiPane::Stack),
         KeyAction::ToggleSummaryPane => app.toggle_pane_visibility(TuiPane::Summary),
         KeyAction::TogglePatchPane => app.toggle_pane_visibility(TuiPane::Patch),
         KeyAction::Up => match app.focused_pane {
-            FocusedPane::Stack => app.select_previous(),
-            FocusedPane::Summary => {}
-            FocusedPane::Diff => {
-                if app.diff_scroll > 0 {
-                    app.diff_scroll -= 1;
-                }
-            }
+            FocusedPane::Stack | FocusedPane::Summary => app.select_previous(),
+            FocusedPane::Diff => app.scroll_diff_by(-1),
         },
         KeyAction::Down => match app.focused_pane {
-            FocusedPane::Stack => app.select_next(),
-            FocusedPane::Summary => {}
-            FocusedPane::Diff => {
-                if app.diff_scroll < app.total_diff_lines().saturating_sub(1) {
-                    app.diff_scroll += 1;
-                }
-            }
+            FocusedPane::Stack | FocusedPane::Summary => app.select_next(),
+            FocusedPane::Diff => app.scroll_diff_by(1),
         },
         KeyAction::Enter => {
             if let Some(branch) = app.selected_branch()
@@ -262,7 +357,10 @@ fn handle_normal_action(app: &mut App, action: KeyAction) -> Result<()> {
             app.search_query.clear();
             app.update_search();
         }
-        KeyAction::Help => app.mode = Mode::Help,
+        KeyAction::Help => {
+            app.help_scroll = 0;
+            app.mode = Mode::Help;
+        }
         KeyAction::Restack => {
             if let Some(branch) = app.selected_branch() {
                 if branch.needs_restack && !branch.is_trunk {
@@ -464,10 +562,102 @@ fn handle_search_key(app: &mut App, key: KeyEvent) -> Result<()> {
     Ok(())
 }
 
-/// Handle actions in help mode
-fn handle_help_action(app: &mut App, _action: KeyAction) {
-    // Any key closes help
-    app.mode = Mode::Normal;
+/// Handle actions in help mode: motion keys scroll, anything else closes.
+fn handle_help_action(app: &mut App, action: KeyAction) {
+    match action {
+        KeyAction::Up | KeyAction::Char('k') => app.help_scroll = app.help_scroll.saturating_sub(1),
+        KeyAction::Down | KeyAction::Char('j') => {
+            app.help_scroll = (app.help_scroll + 1).min(ui::help_line_count())
+        }
+        KeyAction::PageUp => app.help_scroll = app.help_scroll.saturating_sub(10),
+        KeyAction::PageDown => app.help_scroll = (app.help_scroll + 10).min(ui::help_line_count()),
+        _ => app.mode = Mode::Normal,
+    }
+}
+
+/// Palette: chars filter, arrows select, Enter runs the action as if its key was pressed.
+fn handle_palette_key(app: &mut App, key: KeyEvent) -> Result<()> {
+    if is_ctrl_c(&key) {
+        app.should_quit = true;
+        return Ok(());
+    }
+    let matches = keymap::palette_matches(&app.palette_query);
+    match key.code {
+        KeyCode::Esc => app.mode = Mode::Normal,
+        KeyCode::Enter => {
+            app.mode = Mode::Normal;
+            if let Some(binding) = matches.get(app.palette_selected) {
+                return handle_normal_action(app, binding.action);
+            }
+        }
+        KeyCode::Up => app.palette_selected = app.palette_selected.saturating_sub(1),
+        KeyCode::Down => {
+            app.palette_selected = (app.palette_selected + 1).min(matches.len().saturating_sub(1))
+        }
+        KeyCode::Char(c) => {
+            app.palette_query.push(c);
+            app.palette_selected = 0;
+        }
+        KeyCode::Backspace => {
+            app.palette_query.pop();
+            app.palette_selected = 0;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Wheel scrolls the pane under the pointer; a click focuses it and selects a stack row.
+fn handle_mouse(app: &mut App, mouse: MouseEvent, area: Rect) {
+    if app.mode != Mode::Normal {
+        return;
+    }
+    let layout = ui::dashboard_layout(area, app.pane_visibility);
+    let hit = |rect: Option<Rect>| {
+        rect.filter(|r| {
+            mouse.column >= r.x
+                && mouse.column < r.x + r.width
+                && mouse.row >= r.y
+                && mouse.row < r.y + r.height
+        })
+    };
+    let stack = hit(layout.stack);
+    let patch = hit(layout.patch);
+    let summary = hit(layout.summary);
+
+    match mouse.kind {
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            let delta = if mouse.kind == MouseEventKind::ScrollUp {
+                -3
+            } else {
+                3
+            };
+            if patch.is_some() {
+                app.scroll_diff_by(delta);
+            } else if stack.is_some() || summary.is_some() {
+                if delta < 0 {
+                    app.select_previous();
+                } else {
+                    app.select_next();
+                }
+            }
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            if let Some(rect) = stack {
+                app.focused_pane = FocusedPane::Stack;
+                // Row 0 is the border; the list starts at the frame's scroll offset.
+                if mouse.row > rect.y && mouse.row < rect.y + rect.height - 1 {
+                    let row = (mouse.row - rect.y - 1) as usize;
+                    app.select_index(app.stack_list_offset.get() + row);
+                }
+            } else if patch.is_some() {
+                app.focused_pane = FocusedPane::Diff;
+            } else if summary.is_some() {
+                app.focused_pane = FocusedPane::Summary;
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Handle actions in reorder mode
@@ -719,6 +909,7 @@ fn log_key_event(app: &App, key: &KeyEvent) {
         Mode::Input(_) => "input",
         Mode::Reorder => "reorder",
         Mode::MovePicker => "move_picker",
+        Mode::Palette => "palette",
     };
 
     let Ok(mut file) = std::fs::OpenOptions::new()
@@ -740,44 +931,84 @@ fn queue_operation(app: &mut App, request: OperationRequest) {
     app.queue_operation(request);
 }
 
-fn execute_pending_command(command: &PendingCommand) -> Result<Option<String>> {
-    let repo = GitRepo::open()?;
-    let workdir = repo.workdir()?.to_path_buf();
-    drop(repo);
+fn execute_pending_command(command: &PendingCommand) -> Result<CommandResult> {
+    match &command.action {
+        PendingAction::Operation(request) => {
+            let repo = GitRepo::open()?;
+            let workdir = repo.workdir()?.to_path_buf();
+            drop(repo);
+            execute_pending_operation(&workdir, request.clone())
+        }
+        PendingAction::Run(stax_command) => run_stax_command(*stax_command),
+    }
+}
 
-    let PendingAction::Operation(request) = &command.action;
-    execute_pending_operation(&workdir, request.clone())
+/// Hands the terminal to a `stax` subcommand (the dashboard is already torn down).
+fn run_stax_command(command: StaxCommand) -> Result<CommandResult> {
+    let label = command.display();
+    eprintln!("› {label}");
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(command.args())
+        .status();
+    let message = match status {
+        Ok(status) if status.success() => format!("✓ {label} finished"),
+        Ok(status) => match status.code() {
+            Some(code) => format!("✗ {label} exited with status {code}"),
+            None => format!("✗ {label} was interrupted"),
+        },
+        Err(error) => format!("✗ could not run {label}: {error}"),
+    };
+    if command.waits_for_enter() {
+        eprint!("\nPress Enter to return to stax… ");
+        let _ = io::stderr().flush();
+        let mut line = String::new();
+        let _ = io::stdin().read_line(&mut line);
+    }
+    Ok(CommandResult {
+        message: Some(message),
+        offer_undo: false,
+    })
 }
 
 fn execute_pending_operation(
     workdir: &std::path::Path,
     request: OperationRequest,
-) -> Result<Option<String>> {
+) -> Result<CommandResult> {
     let mut status = TuiOperationStatus::default();
-    let mut reporter = TuiOperationReporter {
-        status: &mut status,
+    let mut reporter = ProgressPrinter {
+        inner: TuiOperationReporter {
+            status: &mut status,
+        },
+        started: std::time::Instant::now(),
     };
     let request_for_error = request.clone();
     let result = execute_repository_operation(workdir, request, &mut reporter);
+    let message = |text: String| CommandResult {
+        message: Some(text),
+        offer_undo: false,
+    };
     match result {
         Ok(receipt) => {
             if let OperationOutcome::PullRequestResolved { url, .. } = &receipt.outcome
                 && try_open_url_in_browser(url).is_err()
             {
-                return Ok(Some(browser_open_failed_message(url)));
+                return Ok(message(format!("✗ {}", browser_open_failed_message(url))));
             }
-            Ok(Some(receipt.summary))
+            Ok(message(format!("✓ {}", receipt.summary)))
         }
         Err(error) => {
             if matches!(
                 request_for_error,
                 OperationRequest::ResolvePullRequestUrl { .. }
             ) {
-                return Ok(Some(
-                    "No PR for this branch; run stax submit to create one".into(),
+                return Ok(message(
+                    "✗ No PR for this branch; press s to submit and create one".into(),
                 ));
             }
-            Ok(Some(format!("{}; {}", error.primary, error.action)))
+            Ok(CommandResult {
+                message: Some(format!("✗ {}; {}", error.primary, error.action)),
+                offer_undo: error.kind == OperationErrorKind::RebaseConflict,
+            })
         }
     }
 }
@@ -949,7 +1180,121 @@ fn legacy_apply_reorder_changes(app: &mut App) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::app::tests::{minimal_app, skeleton_branch, test_repo};
+    use super::app::{FocusedPane, Mode};
+    use super::event::KeyAction;
     use super::{TuiOperationReporter, TuiOperationStatus, app::PendingAction};
+    use super::{handle_mouse, handle_normal_action, handle_palette_key};
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    use ratatui::layout::Rect;
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn three_branch_app() -> (tempfile::TempDir, super::App) {
+        let (tempdir, repo) = test_repo();
+        let app = minimal_app(
+            repo,
+            vec![
+                skeleton_branch("b", Some("main"), false),
+                skeleton_branch("a", Some("main"), false),
+                skeleton_branch("main", None, true),
+            ],
+        );
+        (tempdir, app)
+    }
+
+    #[test]
+    fn click_selects_stack_row_and_wheel_scrolls_patch() {
+        let (_repo_dir, mut app) = three_branch_app();
+        let area = Rect::new(0, 0, 100, 40);
+        app.focused_pane = FocusedPane::Diff;
+
+        // Row 0 is the stack border, so row 2 is the second branch.
+        handle_mouse(
+            &mut app,
+            mouse(MouseEventKind::Down(MouseButton::Left), 5, 2),
+            area,
+        );
+        assert_eq!(app.focused_pane, FocusedPane::Stack);
+        assert_eq!(app.selected_index, 1);
+
+        let lines: Vec<_> = (0..20)
+            .map(|i| crate::application::DiffLine {
+                content: if i == 0 {
+                    "@@ -1,19 +1,19 @@".into()
+                } else {
+                    " x".into()
+                },
+                kind: crate::application::DiffLineKind::Context,
+            })
+            .collect();
+        app.patch = crate::tui::patch::PatchView::build(&lines);
+        handle_mouse(&mut app, mouse(MouseEventKind::ScrollDown, 80, 10), area);
+        assert_eq!(app.diff_scroll, 3);
+        handle_mouse(&mut app, mouse(MouseEventKind::ScrollUp, 80, 10), area);
+        assert_eq!(app.diff_scroll, 0);
+
+        // Mouse is ignored while a modal owns input.
+        app.mode = Mode::Help;
+        handle_mouse(
+            &mut app,
+            mouse(MouseEventKind::Down(MouseButton::Left), 5, 1),
+            area,
+        );
+        assert_eq!(app.selected_index, 1);
+    }
+
+    #[test]
+    fn palette_enter_runs_the_matching_action() {
+        let (_repo_dir, mut app) = three_branch_app();
+        handle_normal_action(&mut app, KeyAction::Char(':')).unwrap();
+        assert_eq!(app.mode, Mode::Palette);
+        for c in "undo".chars() {
+            handle_palette_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+            )
+            .unwrap();
+        }
+        handle_palette_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)).unwrap();
+        assert_eq!(app.mode, Mode::Normal);
+        let command = app.pending_command.expect("undo queued");
+        assert_eq!(
+            command.action,
+            PendingAction::Run(super::keymap::StaxCommand::Undo)
+        );
+    }
+
+    #[test]
+    fn stack_navigation_keys_handle_ends_and_forks() {
+        let (_repo_dir, mut app) = three_branch_app();
+        handle_normal_action(&mut app, KeyAction::Char('[')).unwrap();
+        assert!(app.pending_command.is_none(), "trunk has no parent");
+
+        // main has two children: select the first and ask instead of guessing.
+        handle_normal_action(&mut app, KeyAction::Char(']')).unwrap();
+        assert!(app.pending_command.is_none());
+        assert_eq!(app.selected_index, 0);
+        assert!(
+            app.status_message
+                .as_deref()
+                .is_some_and(|m| m.contains("2 child branches"))
+        );
+
+        handle_normal_action(&mut app, KeyAction::Char('G')).unwrap();
+        assert_eq!(app.selected_index, 2);
+        handle_normal_action(&mut app, KeyAction::Char('g')).unwrap();
+        assert_eq!(app.selected_index, 0);
+    }
     use crate::application::{
         OperationEvent, OperationProgress, OperationReporter, OperationRequest, OperationStage,
         PullRequestMode, RestackScope,

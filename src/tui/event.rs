@@ -1,3 +1,4 @@
+use crate::tui::keymap::StaxCommand;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ pub fn poll_event(timeout: Duration) -> std::io::Result<Option<Event>> {
 }
 
 /// Key event types we care about
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum KeyAction {
     // Navigation
     Up,
@@ -52,6 +53,18 @@ pub enum KeyAction {
 
     // Pane navigation
     Tab,
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+    PrevFile,
+    NextFile,
+
+    // Hub
+    CheckoutParent,
+    CheckoutChild,
+    Palette,
+    Run(StaxCommand),
 
     // Unknown
     None,
@@ -112,6 +125,8 @@ impl KeyAction {
             KeyCode::Home => KeyAction::Home,
             KeyCode::End => KeyAction::End,
             KeyCode::Tab => KeyAction::Tab,
+            KeyCode::PageUp => KeyAction::PageUp,
+            KeyCode::PageDown => KeyAction::PageDown,
 
             // Text input (and mode-specific shortcuts handled by each mode handler)
             KeyCode::Char(c) => KeyAction::Char(c),

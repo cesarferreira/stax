@@ -6,7 +6,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState},
+    widgets::{List, ListItem, ListState},
 };
 use std::borrow::Borrow;
 
@@ -254,6 +254,20 @@ pub fn render_stack_tree(f: &mut Frame, app: &App, area: Rect) {
                     status_spans.push(Span::styled(" …", Style::default().fg(Color::Yellow)));
                 }
 
+                if branch.ahead > 0 {
+                    status_spans.push(Span::styled(
+                        format!(" {}↑", branch.ahead),
+                        Style::default().fg(Color::Green),
+                    ));
+                }
+
+                if branch.behind > 0 {
+                    status_spans.push(Span::styled(
+                        format!(" {}↓", branch.behind),
+                        Style::default().fg(Color::Red),
+                    ));
+                }
+
                 if branch.unpushed > 0 {
                     status_spans.push(Span::styled(
                         format!(" {}⬆", branch.unpushed),
@@ -337,8 +351,7 @@ pub fn render_stack_tree(f: &mut Frame, app: &App, area: Rect) {
 
     let list = List::new(items)
         .block(
-            Block::default()
-                .borders(Borders::ALL)
+            crate::tui::ui::rounded_block()
                 .title(Span::styled(title, title_style))
                 .border_style(Style::default().fg(border_color)),
         )
@@ -348,6 +361,7 @@ pub fn render_stack_tree(f: &mut Frame, app: &App, area: Rect) {
     state.select((!branches.is_empty()).then_some(app.selected_index));
 
     f.render_stateful_widget(list, area, &mut state);
+    app.stack_list_offset.set(state.offset());
 }
 
 #[cfg(test)]

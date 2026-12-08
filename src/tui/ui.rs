@@ -1,23 +1,31 @@
 use crate::tui::app::{App, ConfirmAction, FocusedPane, InputAction, Mode, PaneVisibility};
+use crate::tui::keymap::{self, BINDINGS, Section};
 use crate::tui::widgets::{render_details, render_diff, render_reorder_preview, render_stack_tree};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
 };
+
+/// Rounded border block shared by every dashboard pane and overlay.
+pub(crate) fn rounded_block() -> Block<'static> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+}
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DashboardLayout {
-    stack: Option<Rect>,
-    summary: Option<Rect>,
-    patch: Option<Rect>,
-    status: Rect,
+pub(crate) struct DashboardLayout {
+    pub stack: Option<Rect>,
+    pub summary: Option<Rect>,
+    pub patch: Option<Rect>,
+    pub status: Rect,
 }
 
-fn dashboard_layout(area: Rect, visibility: PaneVisibility) -> DashboardLayout {
+pub(crate) fn dashboard_layout(area: Rect, visibility: PaneVisibility) -> DashboardLayout {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -148,165 +156,163 @@ pub fn render(f: &mut Frame, app: &App) {
 
     // Modal overlays
     match &app.mode {
-        Mode::Help => render_help_modal(f),
+        Mode::Help => render_help_modal(f, app.help_scroll),
         Mode::Confirm(action) => render_confirm_modal(f, action),
         Mode::Input(action) => render_input_modal(f, action, &app.input_buffer, app.input_cursor),
         Mode::MovePicker => render_move_picker_modal(f, app),
+        Mode::Palette => render_palette_modal(f, app),
         _ => {}
     }
+
+    if let Some(message) = &app.status_message {
+        render_toast(f, message);
+    }
+}
+
+/// Floating top-right notification; colour follows the ✓/✗ prefix results carry.
+fn render_toast(f: &mut Frame, message: &str) {
+    let area = f.area();
+    let color = match message.chars().next() {
+        Some('✓') => Color::Green,
+        Some('✗') => Color::Red,
+        _ => Color::Yellow,
+    };
+    let max_width = area.width.saturating_sub(4).clamp(10, 64);
+    let text_width = message.chars().count() as u16;
+    let width = (text_width + 4).min(max_width);
+    let inner = width.saturating_sub(4).max(1);
+    let height = (text_width.div_ceil(inner)).clamp(1, 4) + 2;
+    let rect = Rect::new(
+        area.width.saturating_sub(width + 2),
+        1,
+        width,
+        height.min(area.height),
+    );
+    let paragraph = Paragraph::new(Line::from(Span::styled(
+        message.to_string(),
+        Style::default().fg(color).add_modifier(Modifier::BOLD),
+    )))
+    .block(
+        rounded_block()
+            .border_style(Style::default().fg(color))
+            .padding(ratatui::widgets::Padding::horizontal(1)),
+    )
+    .wrap(Wrap { trim: true });
+    f.render_widget(Clear, rect);
+    f.render_widget(paragraph, rect);
 }
 
 /// Render the bottom status bar with keybindings
 fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
-    let status_line = if let Some(msg) = &app.status_message {
-        Line::from(Span::styled(
-            msg.clone(),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ))
-    } else {
-        match app.mode {
-            Mode::Normal => {
-                let (focus_label, focus_color, focus_hint) = match app.focused_pane {
-                    FocusedPane::Stack => (" STACK ", Color::Cyan, "browse branches"),
-                    FocusedPane::Summary => (" SUMMARY ", Color::Blue, "inspect branch"),
-                    FocusedPane::Diff => (" PATCH ", Color::Green, "scroll patch"),
-                };
-                let branch_count = app.branches.len();
-                Line::from(vec![
-                    Span::styled(
-                        focus_label,
-                        Style::default()
-                            .fg(Color::Black)
-                            .bg(focus_color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw(" "),
-                    Span::styled(
-                        format!("{} branches", branch_count),
-                        Style::default().fg(Color::White),
-                    ),
-                    Span::styled(" • ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(focus_hint, Style::default().fg(Color::DarkGray)),
-                ])
-            }
-            Mode::Search => Line::from(vec![
-                Span::styled("/", Style::default().fg(Color::Cyan)),
-                Span::raw(" filtering branches  "),
-                Span::styled("Type", Style::default().fg(Color::Cyan)),
-                Span::raw(" to narrow  "),
-                Span::styled("Esc", Style::default().fg(Color::Cyan)),
-                Span::raw(" close search"),
-            ]),
-            Mode::Help => Line::from("Press any key to close"),
-            Mode::Confirm(_) => Line::from(vec![
-                Span::styled("y", Style::default().fg(Color::Cyan)),
-                Span::raw(" confirm  "),
-                Span::styled("n/Esc", Style::default().fg(Color::Cyan)),
-                Span::raw(" cancel"),
-            ]),
-            Mode::Input(_) => Line::from(vec![
-                Span::styled("⏎", Style::default().fg(Color::Cyan)),
-                Span::raw(" confirm  "),
-                Span::styled("Esc", Style::default().fg(Color::Cyan)),
-                Span::raw(" cancel"),
-            ]),
-            Mode::Reorder => Line::from(vec![
+    let status_line = match app.mode {
+        Mode::Normal => {
+            let (focus_label, focus_color, focus_hint) = match app.focused_pane {
+                FocusedPane::Stack => (" STACK ", Color::Cyan, "browse branches"),
+                FocusedPane::Summary => (" SUMMARY ", Color::Blue, "inspect branch"),
+                FocusedPane::Diff => (" PATCH ", Color::Green, "{ } jump files  g/G ends"),
+            };
+            Line::from(vec![
                 Span::styled(
-                    " ◀ REORDER ▶ ",
+                    focus_label,
                     Style::default()
                         .fg(Color::Black)
-                        .bg(Color::Magenta)
+                        .bg(focus_color)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::raw("  "),
-                Span::styled("Shift+↑/↓", Style::default().fg(Color::Magenta)),
-                Span::raw(" move branch in stack  "),
-                Span::styled("Enter", Style::default().fg(Color::Cyan)),
-                Span::raw(" apply  "),
-                Span::styled("Esc", Style::default().fg(Color::Cyan)),
-                Span::raw(" cancel"),
-            ]),
-            Mode::MovePicker => Line::from(vec![
+                Span::raw(" "),
                 Span::styled(
-                    " MOVE ",
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Magenta)
-                        .add_modifier(Modifier::BOLD),
+                    format!("{} branches", app.branches.len()),
+                    Style::default().fg(Color::White),
                 ),
-                Span::raw("  pick new parent for "),
+                Span::styled(" • ", Style::default().fg(Color::DarkGray)),
                 Span::styled(
-                    format!("'{}'", app.move_picker_source),
-                    Style::default().fg(Color::Cyan),
+                    app.current_branch.clone(),
+                    Style::default().fg(Color::Green),
                 ),
-            ]),
+                Span::styled(" • ", Style::default().fg(Color::DarkGray)),
+                Span::styled(focus_hint, Style::default().fg(Color::DarkGray)),
+            ])
         }
-    };
-
-    let shortcuts_line = match app.mode {
-        Mode::Normal => build_normal_shortcuts(app),
         Mode::Search => Line::from(vec![
-            key_hint("↑↓", Color::Cyan),
-            Span::raw(" navigate  "),
-            key_hint("Enter", Color::Green),
-            Span::raw(" checkout  "),
-            key_hint("Esc", Color::Cyan),
-            Span::raw(" cancel"),
+            Span::styled("/", Style::default().fg(Color::Cyan)),
+            Span::raw(" filtering branches"),
         ]),
-        Mode::Help => Line::from(vec![Span::styled(
-            "? closes this dialog",
-            Style::default().fg(Color::DarkGray),
-        )]),
-        Mode::Confirm(_) => Line::from(vec![
-            key_hint("y", Color::Green),
-            Span::raw(" confirm  "),
-            key_hint("Esc", Color::Red),
-            Span::raw(" cancel"),
-        ]),
-        Mode::Input(_) => Line::from(vec![
-            key_hint("Enter", Color::Green),
-            Span::raw(" accept  "),
-            key_hint("Esc", Color::Red),
-            Span::raw(" cancel"),
+        Mode::Help => Line::from("Help"),
+        Mode::Confirm(_) => Line::from("Confirm"),
+        Mode::Input(_) => Line::from("Input"),
+        Mode::Palette => Line::from(vec![
+            mode_badge(" COMMANDS ", Color::Yellow),
+            Span::raw("  run any action by name"),
         ]),
         Mode::Reorder => Line::from(vec![
-            key_hint("Shift+↑↓", Color::Magenta),
-            Span::raw(" move  "),
-            key_hint("Enter", Color::Green),
-            Span::raw(" apply  "),
-            key_hint("Esc", Color::Red),
-            Span::raw(" cancel"),
+            mode_badge(" ◀ REORDER ▶ ", Color::Magenta),
+            Span::raw("  move the selected branch within its stack"),
         ]),
         Mode::MovePicker => Line::from(vec![
-            key_hint("Type", Color::Cyan),
-            Span::raw(" filter  "),
-            key_hint("↑↓", Color::Cyan),
-            Span::raw(" select  "),
-            key_hint("Enter", Color::Green),
-            Span::raw(" move  "),
-            key_hint("Esc", Color::Red),
-            Span::raw(" cancel"),
+            mode_badge(" MOVE ", Color::Magenta),
+            Span::raw("  pick new parent for "),
+            Span::styled(
+                format!("'{}'", app.move_picker_source),
+                Style::default().fg(Color::Cyan),
+            ),
         ]),
     };
 
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let hints: Vec<(&str, &str, Color)> = match app.mode {
+        Mode::Normal => normal_hints(app),
+        Mode::Search => vec![
+            ("↑↓", "navigate", Color::Cyan),
+            ("Enter", "checkout", Color::Green),
+            ("Esc", "cancel", Color::Red),
+        ],
+        Mode::Help => vec![
+            ("↑↓", "scroll", Color::Cyan),
+            ("any key", "close", Color::Cyan),
+        ],
+        Mode::Confirm(_) => vec![
+            ("y", "confirm", Color::Green),
+            ("n/Esc", "cancel", Color::Red),
+        ],
+        Mode::Input(_) => vec![
+            ("Enter", "accept", Color::Green),
+            ("Esc", "cancel", Color::Red),
+        ],
+        Mode::Reorder => vec![
+            ("Shift+↑↓", "move", Color::Magenta),
+            ("Enter", "apply", Color::Green),
+            ("Esc", "cancel", Color::Red),
+        ],
+        Mode::MovePicker | Mode::Palette => vec![
+            ("Type", "filter", Color::Cyan),
+            ("↑↓", "select", Color::Cyan),
+            ("Enter", "run", Color::Green),
+            ("Esc", "cancel", Color::Red),
+        ],
+    };
+    let shortcuts_line = fit_hints(&hints, inner_width);
+
     let paragraph = Paragraph::new(vec![status_line, shortcuts_line])
-        .block(Block::default().borders(Borders::ALL));
+        .block(rounded_block().border_style(Style::default().fg(Color::DarkGray)));
 
     f.render_widget(paragraph, area);
 }
 
-fn build_normal_shortcuts(app: &App) -> Line<'static> {
-    let mut spans = vec![
-        key_hint("↑↓", Color::Cyan),
-        Span::raw(" move  "),
-        key_hint("Tab", Color::Cyan),
-        Span::raw(" pane  "),
-    ];
+fn mode_badge(label: &'static str, color: Color) -> Span<'static> {
+    Span::styled(
+        label,
+        Style::default()
+            .fg(Color::Black)
+            .bg(color)
+            .add_modifier(Modifier::BOLD),
+    )
+}
 
+/// Normal-mode hints, most important first. The last three are always kept.
+fn normal_hints(app: &App) -> Vec<(&'static str, &'static str, Color)> {
+    let mut hints = Vec::new();
     if let Some(branch) = app.selected_branch() {
-        let (label, action, color) = if !branch.is_current {
+        hints.push(if !branch.is_current {
             ("Enter", "checkout", Color::Green)
         } else if branch.is_trunk {
             ("n", "new", Color::Green)
@@ -314,28 +320,49 @@ fn build_normal_shortcuts(app: &App) -> Line<'static> {
             ("r", "restack", Color::Yellow)
         } else {
             ("s", "submit", Color::Green)
-        };
-
-        spans.push(key_hint(label, color));
-        spans.push(Span::raw(format!(" {}  ", action)));
-
+        });
         if !branch.is_trunk && branch.pr_number.is_some() {
-            spans.push(key_hint("o", Color::Cyan));
-            spans.push(Span::raw(" PR  "));
+            hints.push(("o", "PR", Color::Cyan));
         }
     }
+    hints.extend([
+        ("c", "commit", Color::Green),
+        ("f", "sync", Color::Cyan),
+        ("[ ]", "down/up", Color::Cyan),
+        ("/", "search", Color::Cyan),
+        ("u", "undo", Color::Yellow),
+        ("Tab", "pane", Color::Cyan),
+        ("p", "PRs", Color::Blue),
+        ("1/2/3", "panes", Color::Blue),
+        (":", "commands", Color::Yellow),
+        ("?", "help", Color::Yellow),
+        ("q", "quit", Color::Cyan),
+    ]);
+    hints
+}
 
-    spans.push(key_hint("/", Color::Cyan));
-    spans.push(Span::raw(" search  "));
-    spans.push(key_hint("1/2/3", Color::Blue));
-    spans.push(Span::raw(" panes  "));
-    spans.push(key_hint("m", Color::Magenta));
-    spans.push(Span::raw(" move  "));
-    spans.push(key_hint("?", Color::Yellow));
-    spans.push(Span::raw(" help  "));
-    spans.push(key_hint("q", Color::Cyan));
-    spans.push(Span::raw(" quit"));
-
+/// Keeps as many hints as fit in `width`, always preserving the last three
+/// (palette/help/quit in normal mode) so discovery never falls off-screen.
+fn fit_hints(hints: &[(&str, &str, Color)], width: usize) -> Line<'static> {
+    // Matches the rendered " key " badge plus " text  ".
+    let cost =
+        |(key, text, _): &(&str, &str, Color)| key.chars().count() + text.chars().count() + 5;
+    let pinned = hints.len().saturating_sub(3);
+    let mut budget = width.saturating_sub(hints[pinned..].iter().map(cost).sum());
+    let mut chosen: Vec<&(&str, &str, Color)> = Vec::new();
+    for hint in &hints[..pinned] {
+        if cost(hint) > budget {
+            break;
+        }
+        budget -= cost(hint);
+        chosen.push(hint);
+    }
+    chosen.extend(&hints[pinned..]);
+    let mut spans = Vec::new();
+    for (key, text, color) in chosen {
+        spans.push(key_hint(key, *color));
+        spans.push(Span::raw(format!(" {text}  ")));
+    }
     Line::from(spans)
 }
 
@@ -349,98 +376,183 @@ fn key_hint(label: &str, color: Color) -> Span<'static> {
     )
 }
 
-/// Render help modal
-fn render_help_modal(f: &mut Frame) {
-    let area = centered_rect(60, 70, f.area());
-
-    let help_text = vec![
-        Line::from(vec![Span::styled(
-            "Stax TUI Help",
+/// Lines of the help overlay, generated from the key table.
+fn help_sections() -> Vec<Vec<Line<'static>>> {
+    let heading = |text: &str| {
+        Line::from(Span::styled(
+            text.to_string(),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
-        )]),
+        ))
+    };
+    let entry = |key: &str, label: &str| {
+        Line::from(vec![
+            Span::styled(format!("  {key:<9}"), Style::default().fg(Color::Yellow)),
+            Span::raw(label.to_string()),
+        ])
+    };
+    let mut sections: Vec<Vec<Line<'static>>> = Section::ALL
+        .iter()
+        .map(|section| {
+            let mut lines = vec![heading(section.title())];
+            for binding in BINDINGS.iter().filter(|b| b.section == *section) {
+                // Palette-only actions have no key of their own.
+                let key = if binding.key.is_empty() {
+                    "·"
+                } else {
+                    binding.key
+                };
+                lines.push(entry(key, binding.label));
+            }
+            lines.push(Line::from(""));
+            lines
+        })
+        .collect();
+    sections.push(vec![
+        heading("Reorder (O) / Move (m)"),
+        entry("Shift+↑↓", "Move branch within stack"),
+        entry("Type", "Filter move targets"),
+        entry("Enter", "Apply / move"),
+        entry("Esc", "Cancel"),
         Line::from(""),
-        Line::from(vec![Span::styled(
-            "Navigation",
-            Style::default().add_modifier(Modifier::BOLD),
-        )]),
-        Line::from("  ↑/k      Move selection up"),
-        Line::from("  ↓/j      Move selection down"),
-        Line::from("  Enter    Checkout selected branch"),
-        Line::from("  Tab      Switch focus to patch scrolling"),
-        Line::from("  1        Show/hide Stack pane"),
-        Line::from("  2        Show/hide Summary pane"),
-        Line::from("  3        Show/hide Patch pane"),
+        heading("Mouse"),
+        entry("Click", "Select branch / focus pane"),
+        entry("Wheel", "Scroll patch or branches"),
         Line::from(""),
-        Line::from(vec![Span::styled(
-            "Actions",
-            Style::default().add_modifier(Modifier::BOLD),
-        )]),
-        Line::from("  r        Restack selected branch"),
-        Line::from("  R        Restack all branches"),
-        Line::from("  s        Submit stack (push + create PRs)"),
-        Line::from("  o        Open PR in browser"),
-        Line::from("  n        Create new branch"),
-        Line::from("  e        Rename current branch"),
-        Line::from("  d        Delete selected branch"),
-        Line::from("  O        Reorder stack (swap siblings)"),
-        Line::from("  m        Move branch onto a new parent"),
-        Line::from(""),
-        Line::from(vec![Span::styled(
-            "Reorder Mode (press 'O' to enter)",
-            Style::default().add_modifier(Modifier::BOLD),
-        )]),
-        Line::from("  Shift+↑/K  Move branch up in stack"),
-        Line::from("  Shift+↓/J  Move branch down in stack"),
-        Line::from("  Enter      Apply reparenting and restack"),
-        Line::from("  Esc        Cancel reorder"),
-        Line::from(""),
-        Line::from(vec![Span::styled(
-            "Move Mode (press 'm' to enter)",
-            Style::default().add_modifier(Modifier::BOLD),
-        )]),
-        Line::from("  Type       Filter candidate parents"),
-        Line::from("  ↑/↓        Select candidate"),
-        Line::from("  Enter      Reparent and run `upstack onto`"),
-        Line::from("  Esc        Cancel"),
-        Line::from(""),
-        Line::from(vec![Span::styled(
-            "Other",
-            Style::default().add_modifier(Modifier::BOLD),
-        )]),
-        Line::from("  /        Search/filter branches"),
-        Line::from("  ?        Show this help"),
-        Line::from("  q/Esc    Quit"),
-        Line::from(""),
-        Line::from(vec![Span::styled(
-            "Press any key to close",
+        Line::from(Span::styled(
+            "  · = run from the : palette",
             Style::default().fg(Color::DarkGray),
-        )]),
+        )),
+    ]);
+    sections
+}
+
+/// Rows the help overlay needs in single-column layout (upper bound for scrolling).
+pub(crate) fn help_line_count() -> usize {
+    help_sections().iter().map(Vec::len).sum()
+}
+
+/// Render help modal: two columns when wide enough, scrollable either way.
+fn render_help_modal(f: &mut Frame, scroll: usize) {
+    let area = centered_rect(90, 90, f.area());
+    let block = rounded_block()
+        .title(Span::styled(
+            " stax • keys (also in the : palette) ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(area);
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+
+    let sections = help_sections();
+    let columns: Vec<Vec<Line<'static>>> = if inner.width >= 84 {
+        let total: usize = sections.iter().map(Vec::len).sum();
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        for section in sections {
+            if left.len() + section.len() / 2 < total / 2 {
+                left.extend(section);
+            } else {
+                right.extend(section);
+            }
+        }
+        vec![left, right]
+    } else {
+        vec![sections.into_iter().flatten().collect()]
+    };
+
+    let rects = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(vec![
+            Constraint::Ratio(1, columns.len() as u32);
+            columns.len()
+        ])
+        .split(inner);
+    for (lines, rect) in columns.into_iter().zip(rects.iter()) {
+        let max_scroll = lines.len().saturating_sub(rect.height as usize);
+        let scroll = scroll.min(max_scroll) as u16;
+        f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), *rect);
+    }
+}
+
+/// Render the command palette.
+fn render_palette_modal(f: &mut Frame, app: &App) {
+    let area = centered_fixed(64, 20, f.area());
+    let matches = keymap::palette_matches(&app.palette_query);
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("> ", Style::default().fg(Color::Yellow)),
+            Span::styled(app.palette_query.clone(), Style::default().fg(Color::White)),
+            Span::styled("│", Style::default().fg(Color::Yellow)),
+        ]),
+        Line::from(""),
     ];
-
-    let paragraph = Paragraph::new(help_text)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Help ")
-                .border_style(Style::default().fg(Color::Cyan)),
-        )
-        .wrap(Wrap { trim: false });
-
+    let visible = area.height.saturating_sub(4) as usize;
+    let start = app
+        .palette_selected
+        .saturating_sub(visible.saturating_sub(1));
+    if matches.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (no matching actions)",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    for (i, binding) in matches.iter().enumerate().skip(start).take(visible) {
+        let selected = i == app.palette_selected;
+        let row_style = if selected {
+            Style::default()
+                .bg(Color::Indexed(236))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        lines.push(
+            Line::from(vec![
+                Span::styled(
+                    if selected { "› " } else { "  " },
+                    Style::default().fg(Color::Yellow),
+                ),
+                Span::styled(
+                    format!("{:<6}", binding.key),
+                    Style::default().fg(Color::Yellow),
+                ),
+                Span::raw(binding.label),
+                Span::styled(
+                    format!("  {}", binding.section.title().to_lowercase()),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ])
+            .style(row_style),
+        );
+    }
+    let paragraph = Paragraph::new(lines).block(
+        rounded_block()
+            .title(" Commands ")
+            .border_style(Style::default().fg(Color::Yellow)),
+    );
     f.render_widget(Clear, area);
     f.render_widget(paragraph, area);
 }
 
 /// Render confirmation modal
 fn render_confirm_modal(f: &mut Frame, action: &ConfirmAction) {
-    let area = centered_rect(50, 20, f.area());
+    let area = centered_fixed(56, 8, f.area());
 
-    let message = match action {
-        ConfirmAction::Delete(branch) => format!("Delete branch '{}'?", branch),
-        ConfirmAction::Restack(branch) => format!("Restack '{}'?", branch),
-        ConfirmAction::RestackAll => "Restack all branches?".to_string(),
-        ConfirmAction::ApplyReorder => "Apply reorder and restack affected branches?".to_string(),
+    let (message, yes, no) = match action {
+        ConfirmAction::Delete(branch) => {
+            (format!("Delete branch '{}'?", branch), "delete", "cancel")
+        }
+        ConfirmAction::Restack(branch) => (format!("Restack '{}'?", branch), "restack", "cancel"),
+        ConfirmAction::RestackAll => ("Restack all branches?".to_string(), "restack", "cancel"),
+        ConfirmAction::ApplyReorder => (
+            "Apply reorder and restack affected branches?".to_string(),
+            "apply",
+            "keep editing",
+        ),
     };
 
     let content = vec![
@@ -451,17 +563,16 @@ fn render_confirm_modal(f: &mut Frame, action: &ConfirmAction) {
         )]),
         Line::from(""),
         Line::from(vec![
-            Span::styled("y", Style::default().fg(Color::Green)),
-            Span::raw(" confirm    "),
-            Span::styled("n/Esc", Style::default().fg(Color::Red)),
-            Span::raw(" cancel"),
+            Span::styled(" y ", Style::default().fg(Color::Black).bg(Color::Green)),
+            Span::raw(format!(" {yes}    ")),
+            Span::styled(" n ", Style::default().fg(Color::Black).bg(Color::Red)),
+            Span::raw(format!(" {no}")),
         ]),
     ];
 
     let paragraph = Paragraph::new(content)
         .block(
-            Block::default()
-                .borders(Borders::ALL)
+            rounded_block()
                 .title(" Confirm ")
                 .border_style(Style::default().fg(Color::Yellow)),
         )
@@ -473,7 +584,7 @@ fn render_confirm_modal(f: &mut Frame, action: &ConfirmAction) {
 
 /// Render input modal
 fn render_input_modal(f: &mut Frame, action: &InputAction, input: &str, cursor: usize) {
-    let area = centered_rect(50, 25, f.area());
+    let area = centered_fixed(56, 9, f.area());
 
     let title = match action {
         InputAction::Rename => " Rename Branch ",
@@ -517,8 +628,7 @@ fn render_input_modal(f: &mut Frame, action: &InputAction, input: &str, cursor: 
 
     let paragraph = Paragraph::new(content)
         .block(
-            Block::default()
-                .borders(Borders::ALL)
+            rounded_block()
                 .title(title)
                 .border_style(Style::default().fg(Color::Cyan)),
         )
@@ -632,8 +742,7 @@ fn render_move_picker_modal(f: &mut Frame, app: &App) {
 
     let paragraph = Paragraph::new(lines)
         .block(
-            Block::default()
-                .borders(Borders::ALL)
+            rounded_block()
                 .title(" Move onto ")
                 .border_style(Style::default().fg(Color::Magenta)),
         )
@@ -670,6 +779,18 @@ pub(crate) fn build_tree_prefix(column: usize, max_column: usize, is_selected: b
     s
 }
 
+/// Centered rectangle of a fixed size, shrunk to fit small terminals.
+fn centered_fixed(width: u16, height: u16, r: Rect) -> Rect {
+    let width = width.min(r.width);
+    let height = height.min(r.height);
+    Rect::new(
+        r.x + (r.width - width) / 2,
+        r.y + (r.height - height) / 2,
+        width,
+        height,
+    )
+}
+
 /// Create a centered rectangle
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
     let popup_layout = Layout::default()
@@ -693,7 +814,31 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_tree_prefix, dashboard_layout};
+    use super::{build_tree_prefix, dashboard_layout, fit_hints};
+    use ratatui::style::Color;
+
+    #[test]
+    fn footer_hints_drop_low_priority_entries_but_keep_help() {
+        let hints = [
+            ("Enter", "checkout", Color::Green),
+            ("f", "sync", Color::Cyan),
+            (":", "commands", Color::Yellow),
+            ("?", "help", Color::Yellow),
+            ("q", "quit", Color::Cyan),
+        ];
+        let text = |width| {
+            fit_hints(&hints, width)
+                .spans
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect::<String>()
+        };
+        let narrow = text(40);
+        assert!(narrow.chars().count() <= 40, "{narrow:?}");
+        assert!(narrow.contains("help") && narrow.contains("quit"));
+        assert!(!narrow.contains("sync"));
+        assert!(text(120).contains("sync"));
+    }
     use crate::tui::app::PaneVisibility;
     use ratatui::layout::Rect;
 
