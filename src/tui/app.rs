@@ -367,6 +367,9 @@ pub struct App {
     diff_loader: Option<Receiver<DiffUpdate>>,
     diff_loading: Option<DiffRequest>,
     diff_queued: Option<DiffRequest>,
+    /// Forge remote for building PR links; resolved once at startup from config and libgit2
+    /// (a git subprocess only if the remote is missing from local config), never the network.
+    pr_remote: Option<crate::remote::RemoteInfo>,
 }
 
 impl App {
@@ -434,7 +437,9 @@ impl App {
             diff_loader: None,
             diff_loading: None,
             diff_queued: None,
+            pr_remote: None,
         };
+        app.pr_remote = app.resolve_pr_remote();
 
         app.needs_refresh = false;
         app.branch_details_queued = true;
@@ -447,6 +452,29 @@ impl App {
         app.queue_ci_refresh_for_selected();
 
         Ok(app)
+    }
+
+    /// Same trusted remote `o` opens, so the Summary link and the browser agree.
+    fn resolve_pr_remote(&self) -> Option<crate::remote::RemoteInfo> {
+        let config =
+            crate::config::Config::load_for_trusted_network(self.session.repository_root()).ok()?;
+        crate::remote::TrustedRemoteInfo::from_repo(&self.repo, &config)
+            .ok()
+            .map(|trusted| trusted.remote().clone())
+    }
+
+    /// PR URL for a branch with a known PR, when the remote resolves.
+    pub fn pr_url(&self, branch: &BranchDisplay) -> Option<String> {
+        if branch.is_trunk {
+            return None;
+        }
+        let number = branch.pr_number.filter(|&n| n > 0)?;
+        self.pr_remote.as_ref().map(|remote| remote.pr_url(number))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pr_remote(&mut self, remote: crate::remote::RemoteInfo) {
+        self.pr_remote = Some(remote);
     }
 
     /// Refresh the branch list from the repository
@@ -1702,6 +1730,7 @@ pub(crate) mod tests {
             diff_loader: None,
             diff_loading: None,
             diff_queued: None,
+            pr_remote: None,
         }
     }
 

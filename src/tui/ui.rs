@@ -418,6 +418,7 @@ fn help_sections() -> Vec<Vec<Line<'static>>> {
         Line::from(""),
         heading("Mouse"),
         entry("Click", "Select branch / focus pane"),
+        entry("Click link", "Open the summary's PR link"),
         entry("Wheel", "Scroll patch or branches"),
     ]);
     sections

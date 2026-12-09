@@ -12,8 +12,9 @@ pub fn render_details(f: &mut Frame, app: &App, area: Rect) {
     let branch = app.selected_branch();
     let is_focused = app.focused_pane == FocusedPane::Summary;
 
+    let inner = summary_block().inner(area);
     let content = if let Some(branch) = branch {
-        build_details_content(app, branch)
+        build_details_content(app, branch, inner.width).0
     } else {
         vec![Line::from("No branch selected")]
     };
@@ -29,16 +30,58 @@ pub fn render_details(f: &mut Frame, app: &App, area: Rect) {
         (Color::DarkGray, Style::default().fg(Color::DarkGray))
     };
 
-    let paragraph = Paragraph::new(content).wrap(Wrap { trim: false }).block(
-        crate::tui::ui::rounded_block()
-            .title(Span::styled(" [2] Summary ", title_style))
-            .border_style(Style::default().fg(border_color)),
-    );
+    let block = summary_block()
+        .title(Span::styled(" [2] Summary ", title_style))
+        .border_style(Style::default().fg(border_color));
+    let paragraph = Paragraph::new(content)
+        .wrap(Wrap { trim: false })
+        .block(block);
 
     f.render_widget(paragraph, area);
 }
 
-fn build_details_content(app: &App, branch: &BranchDisplay) -> Vec<Line<'static>> {
+/// The Summary frame, with a column of padding inside each border so the text breathes.
+/// Rendering and mouse hit-testing both take the content area from here.
+fn summary_block() -> ratatui::widgets::Block<'static> {
+    crate::tui::ui::rounded_block().padding(ratatui::widgets::Padding::horizontal(1))
+}
+
+/// PR link text for a pane `inner_width` columns wide: the full URL when it fits on one
+/// row (so terminals can detect it), otherwise a short label. Never wraps.
+fn pr_link_label(app: &App, branch: &BranchDisplay, inner_width: u16) -> Option<String> {
+    let url = app.pr_url(branch)?;
+    if Span::raw(url.as_str()).width() <= inner_width as usize {
+        Some(url)
+    } else {
+        Some(format!("Open PR #{} ↗", branch.pr_number?))
+    }
+}
+
+/// Screen cells of the PR link line `render_details` draws in `area`, if it is visible.
+pub(crate) fn pr_link(app: &App, branch: &BranchDisplay, area: Rect) -> Option<Rect> {
+    let inner = summary_block().inner(area);
+    if inner.width == 0 || inner.height == 0 {
+        return None;
+    }
+    let (lines, index) = build_details_content(app, branch, inner.width);
+    let index = index?;
+    let rows_before = Paragraph::new(lines[..index].to_vec())
+        .wrap(Wrap { trim: false })
+        .line_count(inner.width);
+    let row = inner.y.checked_add(u16::try_from(rows_before).ok()?)?;
+    if row >= inner.bottom() {
+        return None;
+    }
+    let width = (lines[index].width() as u16).min(inner.width);
+    Some(Rect::new(inner.x, row, width, 1))
+}
+
+/// Summary lines plus the index of the PR link line, when there is one.
+fn build_details_content(
+    app: &App,
+    branch: &BranchDisplay,
+    inner_width: u16,
+) -> (Vec<Line<'static>>, Option<usize>) {
     let mut lines = Vec::new();
 
     lines.push(Line::from(vec![
@@ -62,6 +105,7 @@ fn build_details_content(app: &App, branch: &BranchDisplay) -> Vec<Line<'static>
         Span::styled("Next: ", Style::default().fg(Color::DarkGray)),
         primary_action_span(branch),
     ]));
+    lines.push(Line::default());
 
     if !branch.details_loaded && !branch.is_trunk {
         lines.push(Line::from(vec![Span::styled(
@@ -104,6 +148,17 @@ fn build_details_content(app: &App, branch: &BranchDisplay) -> Vec<Line<'static>
         ci_summary_span(branch),
     ]));
 
+    let mut link_index = None;
+    if let Some(label) = pr_link_label(app, branch, inner_width) {
+        link_index = Some(lines.len());
+        lines.push(Line::from(Span::styled(
+            label,
+            Style::default()
+                .fg(Color::Blue)
+                .add_modifier(Modifier::UNDERLINED),
+        )));
+    }
+
     let (live_ci, dimmed) = app.ci_summary_line(branch);
     lines.push(Line::from(vec![Span::styled(
         live_ci,
@@ -114,6 +169,7 @@ fn build_details_content(app: &App, branch: &BranchDisplay) -> Vec<Line<'static>
         },
     )]));
 
+    lines.push(Line::default());
     lines.push(Line::from(vec![Span::styled(
         "Recent commits",
         Style::default().add_modifier(Modifier::BOLD),
@@ -141,7 +197,7 @@ fn build_details_content(app: &App, branch: &BranchDisplay) -> Vec<Line<'static>
         }
     }
 
-    lines
+    (lines, link_index)
 }
 
 fn primary_action_span(branch: &BranchDisplay) -> Span<'static> {
@@ -351,7 +407,8 @@ mod tests {
             .collect();
         let app = minimal_app(repo, vec![branch.clone()]);
 
-        let text: Vec<String> = build_details_content(&app, &branch)
+        let text: Vec<String> = build_details_content(&app, &branch, 80)
+            .0
             .iter()
             .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect();
@@ -361,6 +418,75 @@ mod tests {
             RECENT_COMMITS
         );
         assert_eq!(text.last().map(String::as_str), Some("+2 more commits"));
+    }
+
+    #[test]
+    fn summary_shows_pr_link_on_bottom_border_only_when_pr_exists() {
+        use crate::tui::app::tests::{minimal_app, test_repo};
+        use ratatui::{Terminal, backend::TestBackend, layout::Rect};
+
+        let (_dir, repo) = test_repo();
+        let mut with_pr = branch();
+        with_pr.pr_number = Some(42);
+        let mut app = minimal_app(repo, vec![with_pr, branch()]);
+        app.set_pr_remote(crate::remote::RemoteInfo {
+            name: "origin".into(),
+            forge: crate::remote::ForgeType::GitHub,
+            host: "github.com".into(),
+            namespace: "acme".into(),
+            repo: "widgets".into(),
+            base_url: "https://github.com".into(),
+            api_base_url: None,
+        });
+
+        let render = |app: &crate::tui::app::App, width: u16| {
+            let area = Rect::new(0, 0, width, 14);
+            let mut terminal = Terminal::new(TestBackend::new(width, 14)).unwrap();
+            terminal
+                .draw(|f| super::render_details(f, app, area))
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            let rows = (0..14)
+                .map(|y| {
+                    (0..width)
+                        .map(|x| buffer[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            let link = super::pr_link(app, app.selected_branch().unwrap(), area);
+            (rows, link)
+        };
+        let text_at = |rows: &[String], rect: Rect| -> String {
+            rows[rect.y as usize]
+                .chars()
+                .skip(rect.x as usize)
+                .take(rect.width as usize)
+                .collect()
+        };
+
+        // Wide pane: the full URL sits inside the pane, right under the PR status line,
+        // and the click target covers exactly the drawn text.
+        let url = "https://github.com/acme/widgets/pull/42";
+        let (rows, link) = render(&app, 80);
+        let link = link.expect("link visible");
+        assert_eq!(text_at(&rows, link), url);
+        assert!(rows[link.y as usize - 1].contains("PR: #42"), "{rows:#?}");
+        assert!(
+            rows[13].starts_with("╰──"),
+            "border stays plain: {}",
+            rows[13]
+        );
+
+        // Narrow pane: the status line wraps, the short label follows it, still exact.
+        let (rows, link) = render(&app, 35);
+        let link = link.expect("link visible");
+        assert_eq!(text_at(&rows, link), "Open PR #42 ↗");
+        assert!(rows.iter().all(|row| !row.contains("https://")));
+
+        app.selected_index = 1;
+        let (rows, link) = render(&app, 80);
+        assert!(link.is_none());
+        assert!(rows.iter().all(|row| !row.contains("https://")));
     }
 
     #[test]
