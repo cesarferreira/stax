@@ -681,8 +681,16 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, area: Rect) {
                 }
             } else if patch.is_some() {
                 app.focused_pane = FocusedPane::Diff;
-            } else if summary.is_some() {
+            } else if let Some(rect) = summary {
                 app.focused_pane = FocusedPane::Summary;
+                let link = app.selected_branch().and_then(|branch| {
+                    let (_, link) = crate::tui::widgets::details::pr_link(app, branch, rect)?;
+                    link.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
+                        .then(|| branch.name.clone())
+                });
+                if let Some(branch) = link {
+                    queue_operation(app, OperationRequest::ResolvePullRequestUrl { branch });
+                }
             }
         }
         _ => {}
@@ -1302,6 +1310,96 @@ mod tests {
             area,
         );
         assert_eq!(app.selected_index, 1);
+    }
+
+    fn github_remote() -> crate::remote::RemoteInfo {
+        crate::remote::RemoteInfo {
+            name: "origin".into(),
+            forge: crate::remote::ForgeType::GitHub,
+            host: "github.com".into(),
+            namespace: "acme".into(),
+            repo: "widgets".into(),
+            base_url: "https://github.com".into(),
+            api_base_url: None,
+        }
+    }
+
+    #[test]
+    fn clicking_summary_pr_link_opens_the_pr() {
+        let (_repo_dir, mut app) = three_branch_app();
+        app.branches[0].pr_number = Some(42);
+        app.set_pr_remote(github_remote());
+        let area = Rect::new(0, 0, 100, 40);
+        let summary =
+            crate::tui::ui::dashboard_layout(area, app.pane_visibility, app.branches.len())
+                .summary
+                .expect("summary pane");
+        let link_row = summary.y + summary.height - 1;
+        // 35 columns is too narrow for the URL, so the short label is the target.
+        let link_end = summary.x + 1 + " PR #42 ↗ ".chars().count() as u16;
+        assert!(link_end < summary.x + summary.width - 1, "{summary:?}");
+
+        // Elsewhere in the pane only focuses it.
+        handle_mouse(
+            &mut app,
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                summary.x + 2,
+                summary.y + 2,
+            ),
+            area,
+        );
+        assert_eq!(app.focused_pane, FocusedPane::Summary);
+        assert!(app.pending_command.is_none());
+
+        // Past the end of the link text on the border row is not the link.
+        handle_mouse(
+            &mut app,
+            mouse(MouseEventKind::Down(MouseButton::Left), link_end, link_row),
+            area,
+        );
+        assert!(app.pending_command.is_none());
+
+        handle_mouse(
+            &mut app,
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                summary.x + 5,
+                link_row,
+            ),
+            area,
+        );
+        let pending = app
+            .pending_command
+            .as_ref()
+            .expect("link click queues open");
+        assert_eq!(
+            pending.action,
+            super::PendingAction::Operation(OperationRequest::ResolvePullRequestUrl {
+                branch: "b".into()
+            })
+        );
+    }
+
+    #[test]
+    fn summary_link_click_is_ignored_without_a_pr() {
+        let (_repo_dir, mut app) = three_branch_app();
+        app.set_pr_remote(github_remote());
+        let area = Rect::new(0, 0, 100, 40);
+        let summary =
+            crate::tui::ui::dashboard_layout(area, app.pane_visibility, app.branches.len())
+                .summary
+                .expect("summary pane");
+        handle_mouse(
+            &mut app,
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                summary.x + 5,
+                summary.y + summary.height - 1,
+            ),
+            area,
+        );
+        assert!(app.pending_command.is_none());
     }
 
     #[test]

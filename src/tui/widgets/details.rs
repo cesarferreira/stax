@@ -29,13 +29,43 @@ pub fn render_details(f: &mut Frame, app: &App, area: Rect) {
         (Color::DarkGray, Style::default().fg(Color::DarkGray))
     };
 
-    let paragraph = Paragraph::new(content).wrap(Wrap { trim: false }).block(
-        crate::tui::ui::rounded_block()
-            .title(Span::styled(" [2] Summary ", title_style))
-            .border_style(Style::default().fg(border_color)),
-    );
+    let mut block = crate::tui::ui::rounded_block()
+        .title(Span::styled(" [2] Summary ", title_style))
+        .border_style(Style::default().fg(border_color));
+    // The PR link sits on the bottom border so commits never push it out of view;
+    // spaces around it keep terminal URL detection from swallowing border glyphs.
+    if let Some((label, _)) = branch.and_then(|branch| pr_link(app, branch, area)) {
+        block = block.title_bottom(Span::styled(
+            label,
+            Style::default()
+                .fg(Color::Blue)
+                .add_modifier(Modifier::UNDERLINED),
+        ));
+    }
+
+    let paragraph = Paragraph::new(content)
+        .wrap(Wrap { trim: false })
+        .block(block);
 
     f.render_widget(paragraph, area);
+}
+
+/// Bottom-border PR link label and its clickable cells. Shows the full URL when it
+/// fits (so terminals can detect it), otherwise a short `PR #N ↗` label.
+pub(crate) fn pr_link(app: &App, branch: &BranchDisplay, area: Rect) -> Option<(String, Rect)> {
+    let url = app.pr_url(branch)?;
+    let inner = area.width.checked_sub(2)?;
+    if area.height < 2 {
+        return None;
+    }
+    let full = format!(" {url} ");
+    let label = if full.chars().count() <= inner as usize {
+        full
+    } else {
+        format!(" PR #{} ↗ ", branch.pr_number?)
+    };
+    let width = (label.chars().count() as u16).min(inner);
+    Some((label, Rect::new(area.x + 1, area.bottom() - 1, width, 1)))
 }
 
 fn build_details_content(app: &App, branch: &BranchDisplay) -> Vec<Line<'static>> {
@@ -361,6 +391,58 @@ mod tests {
             RECENT_COMMITS
         );
         assert_eq!(text.last().map(String::as_str), Some("+2 more commits"));
+    }
+
+    #[test]
+    fn summary_shows_pr_link_on_bottom_border_only_when_pr_exists() {
+        use crate::tui::app::tests::{minimal_app, test_repo};
+        use ratatui::{Terminal, backend::TestBackend, layout::Rect};
+
+        let (_dir, repo) = test_repo();
+        let mut with_pr = branch();
+        with_pr.pr_number = Some(42);
+        let mut app = minimal_app(repo, vec![with_pr, branch()]);
+        app.set_pr_remote(crate::remote::RemoteInfo {
+            name: "origin".into(),
+            forge: crate::remote::ForgeType::GitHub,
+            host: "github.com".into(),
+            namespace: "acme".into(),
+            repo: "widgets".into(),
+            base_url: "https://github.com".into(),
+            api_base_url: None,
+        });
+
+        let bottom_row = |app: &crate::tui::app::App, width: u16| {
+            let area = Rect::new(0, 0, width, 12);
+            let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
+            terminal
+                .draw(|f| super::render_details(f, app, area))
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..width)
+                .map(|x| buffer[(x, 11)].symbol().to_string())
+                .collect::<String>()
+        };
+
+        let url = "https://github.com/acme/widgets/pull/42";
+        let row = bottom_row(&app, 80);
+        assert!(row.starts_with(&format!("╰ {url} ─")), "{row}");
+        let selected = app.selected_branch().unwrap();
+        assert_eq!(
+            super::pr_link(&app, selected, Rect::new(0, 0, 80, 12)),
+            Some((
+                format!(" {url} "),
+                Rect::new(1, 11, url.len() as u16 + 2, 1)
+            ))
+        );
+
+        // Too narrow for the URL: a short label, still clickable.
+        let row = bottom_row(&app, 35);
+        assert!(row.starts_with("╰ PR #42 ↗ ─"), "{row}");
+
+        app.selected_index = 1;
+        assert!(!bottom_row(&app, 80).contains("https://"));
+        assert!(!bottom_row(&app, 35).contains("PR #"));
     }
 
     #[test]

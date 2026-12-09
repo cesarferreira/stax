@@ -11,11 +11,11 @@ stax
 ## Features
 
 - Full-width stack tree across the top with ahead/behind counts (matching `st ls`), PR status, sync indicators, and live CI; it is only as tall as the stack (up to 40% of the screen, then it scrolls), with the summary and patch side by side below
-- Selected-branch summary with the recommended next action and live CI progress
+- Selected-branch summary with the recommended next action and live CI progress; when the branch has a PR, its link sits on the summary's bottom border (the full URL when it fits, otherwise `PR #N ↗`) and clicking it opens the PR
 - Patch viewer with file banners instead of raw git headers, old/new line numbers, highlighted changed words in edited lines, and `{`/`}` to jump between files
 - Hub for the rest of stax: sync, commit/amend, merge, undo/redo, split, and the PR browser, readiness, board, and worktree dashboards are one key away
 - Command palette (`:`) that fuzzy-finds every action by name; the help overlay (`?`) is generated from the same key table
-- Mouse support: click a branch to select it, click a pane to focus it, scroll the patch or branch list with the wheel
+- Mouse support: click a branch to select it, click a pane to focus it, click the summary's PR link to open it, scroll the patch or branch list with the wheel
 - Toast notifications for results and errors, and live progress lines while restack/submit run
 - Runtime pane toggles for small terminals (`1` Stack, `2` Summary, `3` Patch), remembered per repo; the footer drops low-priority hints to fit narrow terminals but always keeps `:`, `?`, and `q`
 
