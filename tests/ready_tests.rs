@@ -9,7 +9,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const REMOTE_URL: &str = "https://github.com/test-owner/test-repo.git";
 
 fn ensure_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 fn setup_github_repo(repo: &TestRepo, api_base_url: &str) {

@@ -253,7 +253,7 @@ async fn send_with_retry(
 
 fn ensure_rustls_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
 }
 
@@ -268,10 +268,6 @@ mod tests {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    fn ensure_crypto_provider() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
-
     fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
         let map: HashMap<String, String> = pairs
             .iter()
@@ -281,7 +277,6 @@ mod tests {
     }
 
     fn test_client(server: &MockServer, retries: usize) -> Octocrab {
-        ensure_crypto_provider();
         build_client_with(
             "test-token",
             Some(&server.uri()),

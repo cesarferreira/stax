@@ -9,7 +9,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const SKILLS_BODY: &str = "<!-- stax-skills-version: 0.51.0 -->\n# Stax Skills\n";
 
 fn ensure_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 fn base_cmd(home: &std::path::Path, skills_url: &str, args: &[&str]) -> Command {

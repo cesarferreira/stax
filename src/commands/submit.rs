@@ -1354,7 +1354,7 @@ pub fn run(scope: SubmitScope, options: SubmitOptions) -> Result<()> {
                 suggested_body
             } else if edit {
                 // --edit flag: always open editor
-                Editor::new()
+                Editor::default()
                     .edit(&suggested_body)?
                     .unwrap_or(suggested_body)
             } else {
@@ -1373,7 +1373,7 @@ pub fn run(scope: SubmitScope, options: SubmitOptions) -> Result<()> {
 
                 match options[choice] {
                     "Use default" => suggested_body,
-                    "Edit" => Editor::new()
+                    "Edit" => Editor::default()
                         .edit(&suggested_body)?
                         .unwrap_or(suggested_body),
                     _ => String::new(),
