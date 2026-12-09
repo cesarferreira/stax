@@ -684,7 +684,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, area: Rect) {
             } else if let Some(rect) = summary {
                 app.focused_pane = FocusedPane::Summary;
                 let link = app.selected_branch().and_then(|branch| {
-                    let (_, link) = crate::tui::widgets::details::pr_link(app, branch, rect)?;
+                    let link = crate::tui::widgets::details::pr_link(app, branch, rect)?;
                     link.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
                         .then(|| branch.name.clone())
                 });
@@ -1334,10 +1334,12 @@ mod tests {
             crate::tui::ui::dashboard_layout(area, app.pane_visibility, app.branches.len())
                 .summary
                 .expect("summary pane");
-        let link_row = summary.y + summary.height - 1;
-        // 35 columns is too narrow for the URL, so the short label is the target.
-        let link_end = summary.x + 1 + " PR #42 ↗ ".chars().count() as u16;
+        let link = crate::tui::widgets::details::pr_link(&app, &app.branches[0], summary)
+            .expect("link visible");
+        let link_row = link.y;
+        let link_end = link.x + link.width;
         assert!(link_end < summary.x + summary.width - 1, "{summary:?}");
+        assert!(link_row > summary.y + 2, "{link:?}");
 
         // Elsewhere in the pane only focuses it.
         handle_mouse(
@@ -1352,7 +1354,7 @@ mod tests {
         assert_eq!(app.focused_pane, FocusedPane::Summary);
         assert!(app.pending_command.is_none());
 
-        // Past the end of the link text on the border row is not the link.
+        // Past the end of the link text on the link row is not the link.
         handle_mouse(
             &mut app,
             mouse(MouseEventKind::Down(MouseButton::Left), link_end, link_row),
@@ -1364,7 +1366,7 @@ mod tests {
             &mut app,
             mouse(
                 MouseEventKind::Down(MouseButton::Left),
-                summary.x + 5,
+                link.x + 2,
                 link_row,
             ),
             area,
@@ -1390,15 +1392,14 @@ mod tests {
             crate::tui::ui::dashboard_layout(area, app.pane_visibility, app.branches.len())
                 .summary
                 .expect("summary pane");
-        handle_mouse(
-            &mut app,
-            mouse(
-                MouseEventKind::Down(MouseButton::Left),
-                summary.x + 5,
-                summary.y + summary.height - 1,
-            ),
-            area,
-        );
+        // No row of the pane opens anything when the branch has no PR.
+        for row in summary.y..summary.y + summary.height {
+            handle_mouse(
+                &mut app,
+                mouse(MouseEventKind::Down(MouseButton::Left), summary.x + 3, row),
+                area,
+            );
+        }
         assert!(app.pending_command.is_none());
     }
 

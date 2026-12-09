@@ -13,7 +13,7 @@ pub fn render_details(f: &mut Frame, app: &App, area: Rect) {
     let is_focused = app.focused_pane == FocusedPane::Summary;
 
     let content = if let Some(branch) = branch {
-        build_details_content(app, branch)
+        build_details_content(app, branch, area.width.saturating_sub(2)).0
     } else {
         vec![Line::from("No branch selected")]
     };
@@ -29,20 +29,9 @@ pub fn render_details(f: &mut Frame, app: &App, area: Rect) {
         (Color::DarkGray, Style::default().fg(Color::DarkGray))
     };
 
-    let mut block = crate::tui::ui::rounded_block()
+    let block = crate::tui::ui::rounded_block()
         .title(Span::styled(" [2] Summary ", title_style))
         .border_style(Style::default().fg(border_color));
-    // The PR link sits on the bottom border so commits never push it out of view;
-    // spaces around it keep terminal URL detection from swallowing border glyphs.
-    if let Some((label, _)) = branch.and_then(|branch| pr_link(app, branch, area)) {
-        block = block.title_bottom(Span::styled(
-            label,
-            Style::default()
-                .fg(Color::Blue)
-                .add_modifier(Modifier::UNDERLINED),
-        ));
-    }
-
     let paragraph = Paragraph::new(content)
         .wrap(Wrap { trim: false })
         .block(block);
@@ -50,25 +39,42 @@ pub fn render_details(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(paragraph, area);
 }
 
-/// Bottom-border PR link label and its clickable cells. Shows the full URL when it
-/// fits (so terminals can detect it), otherwise a short `PR #N ↗` label.
-pub(crate) fn pr_link(app: &App, branch: &BranchDisplay, area: Rect) -> Option<(String, Rect)> {
+/// PR link text for a pane `inner_width` columns wide: the full URL when it fits on one
+/// row (so terminals can detect it), otherwise a short label. Never wraps.
+fn pr_link_label(app: &App, branch: &BranchDisplay, inner_width: u16) -> Option<String> {
     let url = app.pr_url(branch)?;
-    let inner = area.width.checked_sub(2)?;
-    if area.height < 2 {
-        return None;
-    }
-    let full = format!(" {url} ");
-    let label = if Span::raw(full.as_str()).width() <= inner as usize {
-        full
+    if Span::raw(url.as_str()).width() <= inner_width as usize {
+        Some(url)
     } else {
-        format!(" PR #{} ↗ ", branch.pr_number?)
-    };
-    let width = (Span::raw(label.as_str()).width() as u16).min(inner);
-    Some((label, Rect::new(area.x + 1, area.bottom() - 1, width, 1)))
+        Some(format!("Open PR #{} ↗", branch.pr_number?))
+    }
 }
 
-fn build_details_content(app: &App, branch: &BranchDisplay) -> Vec<Line<'static>> {
+/// Screen cells of the PR link line `render_details` draws in `area`, if it is visible.
+pub(crate) fn pr_link(app: &App, branch: &BranchDisplay, area: Rect) -> Option<Rect> {
+    let inner = area.inner(ratatui::layout::Margin::new(1, 1));
+    if inner.width == 0 || inner.height == 0 {
+        return None;
+    }
+    let (lines, index) = build_details_content(app, branch, inner.width);
+    let index = index?;
+    let rows_before = Paragraph::new(lines[..index].to_vec())
+        .wrap(Wrap { trim: false })
+        .line_count(inner.width);
+    let row = inner.y.checked_add(u16::try_from(rows_before).ok()?)?;
+    if row >= inner.bottom() {
+        return None;
+    }
+    let width = (lines[index].width() as u16).min(inner.width);
+    Some(Rect::new(inner.x, row, width, 1))
+}
+
+/// Summary lines plus the index of the PR link line, when there is one.
+fn build_details_content(
+    app: &App,
+    branch: &BranchDisplay,
+    inner_width: u16,
+) -> (Vec<Line<'static>>, Option<usize>) {
     let mut lines = Vec::new();
 
     lines.push(Line::from(vec![
@@ -134,6 +140,17 @@ fn build_details_content(app: &App, branch: &BranchDisplay) -> Vec<Line<'static>
         ci_summary_span(branch),
     ]));
 
+    let mut link_index = None;
+    if let Some(label) = pr_link_label(app, branch, inner_width) {
+        link_index = Some(lines.len());
+        lines.push(Line::from(Span::styled(
+            label,
+            Style::default()
+                .fg(Color::Blue)
+                .add_modifier(Modifier::UNDERLINED),
+        )));
+    }
+
     let (live_ci, dimmed) = app.ci_summary_line(branch);
     lines.push(Line::from(vec![Span::styled(
         live_ci,
@@ -171,7 +188,7 @@ fn build_details_content(app: &App, branch: &BranchDisplay) -> Vec<Line<'static>
         }
     }
 
-    lines
+    (lines, link_index)
 }
 
 fn primary_action_span(branch: &BranchDisplay) -> Span<'static> {
@@ -381,7 +398,8 @@ mod tests {
             .collect();
         let app = minimal_app(repo, vec![branch.clone()]);
 
-        let text: Vec<String> = build_details_content(&app, &branch)
+        let text: Vec<String> = build_details_content(&app, &branch, 80)
+            .0
             .iter()
             .map(|line| line.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect();
@@ -412,37 +430,54 @@ mod tests {
             api_base_url: None,
         });
 
-        let bottom_row = |app: &crate::tui::app::App, width: u16| {
-            let area = Rect::new(0, 0, width, 12);
-            let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
+        let render = |app: &crate::tui::app::App, width: u16| {
+            let area = Rect::new(0, 0, width, 14);
+            let mut terminal = Terminal::new(TestBackend::new(width, 14)).unwrap();
             terminal
                 .draw(|f| super::render_details(f, app, area))
                 .unwrap();
             let buffer = terminal.backend().buffer().clone();
-            (0..width)
-                .map(|x| buffer[(x, 11)].symbol().to_string())
-                .collect::<String>()
+            let rows = (0..14)
+                .map(|y| {
+                    (0..width)
+                        .map(|x| buffer[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            let link = super::pr_link(app, app.selected_branch().unwrap(), area);
+            (rows, link)
+        };
+        let text_at = |rows: &[String], rect: Rect| -> String {
+            rows[rect.y as usize]
+                .chars()
+                .skip(rect.x as usize)
+                .take(rect.width as usize)
+                .collect()
         };
 
+        // Wide pane: the full URL sits inside the pane, right under the PR status line,
+        // and the click target covers exactly the drawn text.
         let url = "https://github.com/acme/widgets/pull/42";
-        let row = bottom_row(&app, 80);
-        assert!(row.starts_with(&format!("╰ {url} ─")), "{row}");
-        let selected = app.selected_branch().unwrap();
-        assert_eq!(
-            super::pr_link(&app, selected, Rect::new(0, 0, 80, 12)),
-            Some((
-                format!(" {url} "),
-                Rect::new(1, 11, url.len() as u16 + 2, 1)
-            ))
+        let (rows, link) = render(&app, 80);
+        let link = link.expect("link visible");
+        assert_eq!(text_at(&rows, link), url);
+        assert!(rows[link.y as usize - 1].contains("PR: #42"), "{rows:#?}");
+        assert!(
+            rows[13].starts_with("╰──"),
+            "border stays plain: {}",
+            rows[13]
         );
 
-        // Too narrow for the URL: a short label, still clickable.
-        let row = bottom_row(&app, 35);
-        assert!(row.starts_with("╰ PR #42 ↗ ─"), "{row}");
+        // Narrow pane: the status line wraps, the short label follows it, still exact.
+        let (rows, link) = render(&app, 35);
+        let link = link.expect("link visible");
+        assert_eq!(text_at(&rows, link), "Open PR #42 ↗");
+        assert!(rows.iter().all(|row| !row.contains("https://")));
 
         app.selected_index = 1;
-        assert!(!bottom_row(&app, 80).contains("https://"));
-        assert!(!bottom_row(&app, 35).contains("PR #"));
+        let (rows, link) = render(&app, 80);
+        assert!(link.is_none());
+        assert!(rows.iter().all(|row| !row.contains("https://")));
     }
 
     #[test]
