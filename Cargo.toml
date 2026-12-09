@@ -118,8 +118,8 @@ update-informer = "1"
 tempfile = "3"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 
-# TLS crypto provider (needed to install default provider for tests using octocrab)
-rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+# TLS crypto provider shared by reqwest and octocrab.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
 
 # Local web workspace (`st web`)
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "form", "json"] }

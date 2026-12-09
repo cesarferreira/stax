@@ -8396,7 +8396,7 @@ mod forge_mock_tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn ensure_crypto_provider() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
 
     fn write_test_config(home: &Path, api_base_url: &str) {

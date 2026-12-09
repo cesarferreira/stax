@@ -142,7 +142,7 @@ fn test_comments_from_deep_stack_no_pr() {
 
 #[tokio::test]
 async fn reviews_alias_lists_a_stack_inbox_as_json() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let server = MockServer::start().await;
     let repo = TestRepo::new();
     let home = repo.clean_home();
@@ -196,7 +196,7 @@ async fn reviews_alias_lists_a_stack_inbox_as_json() {
 
 #[tokio::test]
 async fn reviews_inbox_renders_inline_comment_location() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let server = MockServer::start().await;
     let repo = TestRepo::new();
     let home = repo.clean_home();
@@ -245,7 +245,7 @@ async fn reviews_inbox_renders_inline_comment_location() {
 
 #[tokio::test]
 async fn reviews_inbox_reports_comment_api_failures() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let server = MockServer::start().await;
     let repo = TestRepo::new();
     let home = repo.clean_home();
@@ -284,7 +284,7 @@ async fn reviews_inbox_reports_comment_api_failures() {
 
 #[tokio::test]
 async fn reviews_inbox_reports_actionable_auth_hint_for_not_found_comments() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let server = MockServer::start().await;
     let repo = TestRepo::new();
     let home = repo.clean_home();

@@ -1478,7 +1478,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         async fn client(server: &MockServer) -> GitHubClient {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             let octocrab = Octocrab::builder()
                 .base_uri(server.uri())
                 .unwrap()

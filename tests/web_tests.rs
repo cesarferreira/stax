@@ -11,7 +11,7 @@ use stax::web::server::BoundServer;
 use stax::web::session::{SharedSession, WebSession, make_shared};
 
 fn ensure_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 fn web_command(cwd: &Path) -> Command {

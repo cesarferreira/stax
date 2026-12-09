@@ -1196,7 +1196,7 @@ mod tests {
 
     #[test]
     fn authenticated_forge_client_does_not_forward_headers_across_origins() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             for (auth_style, header_name) in [
@@ -1247,7 +1247,7 @@ mod tests {
 
     #[test]
     fn authenticated_forge_client_preserves_same_origin_redirects() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let server = MockServer::start().await;

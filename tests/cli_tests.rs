@@ -52,7 +52,7 @@ fn stax_with_home(args: &[&str], home: &std::path::Path) -> std::process::Output
 }
 
 fn ensure_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 const TEST_SHELL: &str = "/bin/bash";

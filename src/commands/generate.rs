@@ -221,7 +221,7 @@ fn generate_pr_body(
 
     // Let user review/edit the generated body
     let final_body = if edit {
-        Editor::new()
+        Editor::default()
             .edit(&generated_body)?
             .unwrap_or(generated_body)
     } else if no_prompt {
@@ -243,7 +243,7 @@ fn generate_pr_body(
 
         match choice {
             0 => generated_body,
-            1 => Editor::new()
+            1 => Editor::default()
                 .edit(&generated_body)?
                 .unwrap_or(generated_body),
             _ => {
@@ -330,7 +330,7 @@ fn generate_pr_title(
     let title = parse_ai_pr_title_json(&raw)?;
 
     let final_title = if edit {
-        Editor::new().edit(&title)?.unwrap_or(title)
+        Editor::default().edit(&title)?.unwrap_or(title)
     } else if no_prompt {
         title
     } else {
@@ -349,7 +349,7 @@ fn generate_pr_title(
 
         match choice {
             0 => title,
-            1 => Editor::new().edit(&title)?.unwrap_or(title),
+            1 => Editor::default().edit(&title)?.unwrap_or(title),
             _ => {
                 println!("{}", "Cancelled.".yellow());
                 return Ok(());
@@ -416,7 +416,7 @@ fn generate_commit_msg(
     }
 
     let final_message = if edit {
-        Editor::new().edit(&message)?.unwrap_or(message)
+        Editor::default().edit(&message)?.unwrap_or(message)
     } else if no_prompt {
         message
     } else {
@@ -435,7 +435,7 @@ fn generate_commit_msg(
 
         match choice {
             0 => message,
-            1 => Editor::new().edit(&message)?.unwrap_or(message),
+            1 => Editor::default().edit(&message)?.unwrap_or(message),
             _ => {
                 println!("{}", "Cancelled.".yellow());
                 return Ok(());
