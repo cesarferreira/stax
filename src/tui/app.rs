@@ -367,7 +367,8 @@ pub struct App {
     diff_loader: Option<Receiver<DiffUpdate>>,
     diff_loading: Option<DiffRequest>,
     diff_queued: Option<DiffRequest>,
-    /// Forge remote for building PR links; resolved once from local config, no network.
+    /// Forge remote for building PR links; resolved once at startup from config and libgit2
+    /// (a git subprocess only if the remote is missing from local config), never the network.
     pr_remote: Option<crate::remote::RemoteInfo>,
 }
 
@@ -467,7 +468,7 @@ impl App {
         if branch.is_trunk {
             return None;
         }
-        let number = branch.pr_number?;
+        let number = branch.pr_number.filter(|&n| n > 0)?;
         self.pr_remote.as_ref().map(|remote| remote.pr_url(number))
     }
 

@@ -59,12 +59,12 @@ pub(crate) fn pr_link(app: &App, branch: &BranchDisplay, area: Rect) -> Option<(
         return None;
     }
     let full = format!(" {url} ");
-    let label = if full.chars().count() <= inner as usize {
+    let label = if Span::raw(full.as_str()).width() <= inner as usize {
         full
     } else {
         format!(" PR #{} ↗ ", branch.pr_number?)
     };
-    let width = (label.chars().count() as u16).min(inner);
+    let width = (Span::raw(label.as_str()).width() as u16).min(inner);
     Some((label, Rect::new(area.x + 1, area.bottom() - 1, width, 1)))
 }
 
