@@ -12,8 +12,9 @@ pub fn render_details(f: &mut Frame, app: &App, area: Rect) {
     let branch = app.selected_branch();
     let is_focused = app.focused_pane == FocusedPane::Summary;
 
+    let inner = summary_block().inner(area);
     let content = if let Some(branch) = branch {
-        build_details_content(app, branch, area.width.saturating_sub(2)).0
+        build_details_content(app, branch, inner.width).0
     } else {
         vec![Line::from("No branch selected")]
     };
@@ -29,7 +30,7 @@ pub fn render_details(f: &mut Frame, app: &App, area: Rect) {
         (Color::DarkGray, Style::default().fg(Color::DarkGray))
     };
 
-    let block = crate::tui::ui::rounded_block()
+    let block = summary_block()
         .title(Span::styled(" [2] Summary ", title_style))
         .border_style(Style::default().fg(border_color));
     let paragraph = Paragraph::new(content)
@@ -37,6 +38,12 @@ pub fn render_details(f: &mut Frame, app: &App, area: Rect) {
         .block(block);
 
     f.render_widget(paragraph, area);
+}
+
+/// The Summary frame, with a column of padding inside each border so the text breathes.
+/// Rendering and mouse hit-testing both take the content area from here.
+fn summary_block() -> ratatui::widgets::Block<'static> {
+    crate::tui::ui::rounded_block().padding(ratatui::widgets::Padding::horizontal(1))
 }
 
 /// PR link text for a pane `inner_width` columns wide: the full URL when it fits on one
@@ -52,7 +59,7 @@ fn pr_link_label(app: &App, branch: &BranchDisplay, inner_width: u16) -> Option<
 
 /// Screen cells of the PR link line `render_details` draws in `area`, if it is visible.
 pub(crate) fn pr_link(app: &App, branch: &BranchDisplay, area: Rect) -> Option<Rect> {
-    let inner = area.inner(ratatui::layout::Margin::new(1, 1));
+    let inner = summary_block().inner(area);
     if inner.width == 0 || inner.height == 0 {
         return None;
     }
@@ -98,6 +105,7 @@ fn build_details_content(
         Span::styled("Next: ", Style::default().fg(Color::DarkGray)),
         primary_action_span(branch),
     ]));
+    lines.push(Line::default());
 
     if !branch.details_loaded && !branch.is_trunk {
         lines.push(Line::from(vec![Span::styled(
@@ -161,6 +169,7 @@ fn build_details_content(
         },
     )]));
 
+    lines.push(Line::default());
     lines.push(Line::from(vec![Span::styled(
         "Recent commits",
         Style::default().add_modifier(Modifier::BOLD),
