@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.124.0] - 2026-12-10
+
+### 🚀 Features
+
+- *(tui)* Make the dashboard a stax hub with a command palette, richer patch view, and mouse support ([#1003](https://github.com/cesarferreira/stax/issues/1003))
+- *(tui)* Show the stack as a full-width band so branch names and PR numbers stop getting cut off ([#1004](https://github.com/cesarferreira/stax/issues/1004))
+
+### 🐛 Bug Fixes
+
+- *(merge)* Remove macOS desktop notifications
+- Clear Rust compiler deprecation warnings ([#1006](https://github.com/cesarferreira/stax/issues/1006))
+
+### 💼 Other
+
+- Publish the crate from an include allowlist ([#1001](https://github.com/cesarferreira/stax/issues/1001))
+- Show a clickable PR link in the TUI summary pane ([#1005](https://github.com/cesarferreira/stax/issues/1005))
+- Updated cargo lock
+- Show progress during slow sync working-tree checks ([#1008](https://github.com/cesarferreira/stax/issues/1008))
 ## [0.123.1] - 2026-12-03
 
 ### 🐛 Bug Fixes
@@ -11,6 +29,7 @@ All notable changes to this project will be documented in this file.
 
 ### ⚙️ Miscellaneous Tasks
 
+- Release
 - Release
 ## [0.123.0] - 2026-12-01
 
