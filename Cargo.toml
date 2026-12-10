@@ -34,13 +34,13 @@ autotests = false
 # `tests/` is left out: the suite embeds files from `docs/` via `include_str!`,
 # so it cannot build from the published tarball anyway.
 include = [
-    "src/**",
-    "assets/*.wav",
-    "assets/*.LICENSE.md",
-    "CHANGELOG.md",
-    "skills.md",
-    "README.md",
-    "LICENSE",
+    "/src/**",
+    "/assets/*.wav",
+    "/assets/*.LICENSE.md",
+    "/CHANGELOG.md",
+    "/skills.md",
+    "/README.md",
+    "/LICENSE",
 ]
 
 [lib]
