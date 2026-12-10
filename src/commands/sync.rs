@@ -397,6 +397,9 @@ fn stale_stack_warning(consequence: &str, error: &anyhow::Error) -> String {
     .to_string()
 }
 
+/// How long the working-tree check runs before sync shows a spinner for it.
+const DIRTY_CHECK_SPINNER_DELAY: Duration = Duration::from_millis(300);
+
 struct SyncContext {
     workdir: PathBuf,
     config: Config,
@@ -556,7 +559,18 @@ impl SyncContext {
     }
 
     fn handle_dirty_tree(&mut self, repo: &GitRepo) -> Result<SyncFlow> {
-        if repo.is_dirty()? {
+        // `git status` can take seconds in a large repo (e.g. when its
+        // fsmonitor daemon is not running). Show a spinner only when it is
+        // slow, and clear it afterwards: the "Syncing repository..." header
+        // must not print before a dirty-tree bail.
+        let status_timer = LiveTimer::maybe_new_deferred(
+            !self.quiet,
+            "Check working tree",
+            DIRTY_CHECK_SPINNER_DELAY,
+        );
+        let dirty = repo.is_dirty();
+        drop(status_timer);
+        if dirty? {
             match self.stash_policy {
                 StashPolicy::Never => {
                     return Err(DirtyWorkingTree.into());

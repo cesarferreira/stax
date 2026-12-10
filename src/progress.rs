@@ -1,5 +1,5 @@
 use colored::Colorize;
-use indicatif::{ProgressBar, ProgressStyle};
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -53,7 +53,14 @@ impl LiveTimer {
     }
 
     fn new_with_output(message: &str, output: TimerOutput) -> Self {
+        Self::build(message, output, None)
+    }
+
+    fn build(message: &str, output: TimerOutput, reveal_after: Option<Duration>) -> Self {
         let bar = ProgressBar::new_spinner();
+        if reveal_after.is_some() {
+            bar.set_draw_target(ProgressDrawTarget::hidden());
+        }
         bar.set_style(
             ProgressStyle::default_spinner()
                 .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"])
@@ -67,10 +74,19 @@ impl LiveTimer {
         let label = message.to_string();
         let detail = Arc::new(Mutex::new(String::new()));
         let detail_for_thread = Arc::clone(&detail);
+        let mut hidden = reveal_after.is_some();
 
         let thread = std::thread::spawn(move || {
             while !stop_clone.load(Ordering::Relaxed) {
                 let elapsed = bar_clone.elapsed();
+                if hidden {
+                    if reveal_after.is_some_and(|delay| elapsed < delay) {
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                    bar_clone.set_draw_target(ProgressDrawTarget::stderr());
+                    hidden = false;
+                }
                 let time_str = crate::duration_fmt::format_elapsed(elapsed);
                 let detail_text = lock_detail(&detail_for_thread).clone();
                 let detail_rendered = if detail_text.is_empty() {
@@ -97,6 +113,17 @@ impl LiveTimer {
             thread: Some(thread),
             output,
         }
+    }
+
+    /// Like [`LiveTimer::maybe_new`], but the spinner stays hidden until the
+    /// work has run for `reveal_after`, so fast steps never flash a spinner.
+    /// Drop it to clear the spinner without printing a row.
+    pub fn maybe_new_deferred(
+        enabled: bool,
+        message: &str,
+        reveal_after: Duration,
+    ) -> Option<Self> {
+        enabled.then(|| Self::build(message, TimerOutput::Stdout, Some(reveal_after)))
     }
 
     /// Handle for updating the child line under this timer from another thread.
@@ -283,6 +310,7 @@ mod tests {
     use super::{LiveTimer, format_timer_message, lock_detail};
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     #[test]
     fn dropping_timer_stops_its_worker_thread() {
@@ -295,6 +323,20 @@ mod tests {
             stop_flag.load(Ordering::Relaxed),
             "dropping a live timer must signal its worker thread to stop"
         );
+    }
+
+    #[test]
+    fn dropping_a_hidden_deferred_timer_stops_its_worker_thread() {
+        let timer = LiveTimer::maybe_new_deferred(true, "Fast", Duration::from_secs(60))
+            .expect("enabled timer");
+        let stop_flag = Arc::clone(&timer.stop_flag);
+        drop(timer);
+        assert!(stop_flag.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn deferred_timer_is_none_when_disabled() {
+        assert!(LiveTimer::maybe_new_deferred(false, "Quiet", Duration::ZERO).is_none());
     }
 
     #[test]
