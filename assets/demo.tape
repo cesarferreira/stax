@@ -3,40 +3,43 @@
 
 Output assets/demo.gif
 
-Set Shell "bash"
-Set Width 960
-Set Height 560
+Set Shell "zsh"
+Set Width 1040
+Set Height 640
+Set FontFamily "Hack Nerd Font Mono"
 Set FontSize 16
 Set Framerate 20
 Set Theme "Catppuccin Mocha"
 Set Frame "macos"
-Set Title "stax — ~/acme-app"
-Set Background "#0b2239 #0a7e7a"
-Set TypingSpeed 28ms
+Set Title "project-x"
+Set Background "sonoma"
+Set TypingSpeed 38ms
 Set Easing "ease-in-out"
 Set Transition 450ms
 Set CaptionSize 16
-Set WaitPattern "❯$"
+Set WaitPattern "[➜❯]$"
 
 Env CLICOLOR_FORCE 1
 
-# Spin up an isolated sandbox repo so the demo is 100% reproducible & offline
+# Prepare an isolated sandbox repo with realistic multi-stack branches
 Hide
-Type "rm -rf /tmp/stax-demo-repo /tmp/stax-demo-origin.git /tmp/stax-demo-home"
+Type `export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH" STARSHIP_CONFIG="$HOME/.config/starship.toml"`
 Enter
-Type "mkdir -p /tmp/stax-demo-repo /tmp/stax-demo-home/.config/stax"
+Type "rm -rf /tmp/project-x /tmp/project-x-origin.git /tmp/stax-demo-home"
+Enter
+Type "mkdir -p /tmp/project-x /tmp/stax-demo-home/.config/stax"
 Enter
 Type `printf '[branch]\nformat = "{message}"\n[ui]\ntips = false\n' > /tmp/stax-demo-home/.config/stax/config.toml`
 Enter
-Type "git init --bare -b main /tmp/stax-demo-origin.git >/dev/null 2>&1"
+Type "git init --bare -b main /tmp/project-x-origin.git >/dev/null 2>&1"
 Enter
-Type "cd /tmp/stax-demo-repo && git init -b main >/dev/null"
+Type "cd /tmp/project-x && git init -b main >/dev/null"
 Enter
-Type `git config user.name "dev" && git config user.email "dev@acme.dev"`
+Type `git config user.name "Cesar Ferreira" && git config user.email "cesar@acme.dev"`
 Enter
-Type "git remote add origin /tmp/stax-demo-origin.git"
+Type "git remote add origin /tmp/project-x-origin.git"
 Enter
-Type `echo "# acme-app" > README.md && git add README.md && git commit -m "Initial commit" >/dev/null`
+Type `echo "# project-x" > README.md && git add README.md && git commit -m "Initial commit" >/dev/null`
 Enter
 Type "git push -u origin main >/dev/null 2>&1"
 Enter
@@ -44,78 +47,74 @@ Type "export HOME=/tmp/stax-demo-home"
 Enter
 Type "st init --trunk main >/dev/null"
 Enter
-Type `export PS1='\[\e[1;36m\]~/acme-app\[\e[0m\] \[\e[1;32m\]❯\[\e[0m\] '`
+Type `echo "auth" > auth.md && st create feature/auth -am "Add auth" >/dev/null 2>&1`
 Enter
+Type `echo "ui" > auth_ui.md && st create feature/auth-ui -am "Add auth UI" >/dev/null 2>&1`
+Enter
+Type `echo "val" > auth_val.md && st create feature/auth-validation -am "Validate tokens" >/dev/null 2>&1`
+Enter
+Type `st co feature/auth >/dev/null 2>&1 && echo "fix" >> auth.md && st m -a >/dev/null 2>&1`
+Enter
+Type `st trunk >/dev/null 2>&1`
+Enter
+Type `echo "pay" > pay.md && st create feature/payments -am "Add payments" >/dev/null 2>&1`
+Enter
+Type `echo "api" > pay_api.md && st create feature/payments-api -am "Payments API" >/dev/null 2>&1`
+Enter
+Type `echo "retry" > retry.md && st create bugfix/payments-retries -am "Fix retries" >/dev/null 2>&1`
+Enter
+Type `st co feature/payments >/dev/null 2>&1 && echo "fix" >> pay.md && st m -a >/dev/null 2>&1`
+Enter
+Type `st trunk >/dev/null 2>&1`
+Enter
+Type `echo "profile" > profile.md && st create feature/profile -am "User profile" >/dev/null 2>&1`
+Enter
+Type `echo "edit" > profile_edit.md && st create feature/profile-edit -am "Edit profile" >/dev/null 2>&1`
+Enter
+Type `st co feature/auth >/dev/null 2>&1`
+Enter
+Wait />$/
+Type `eval "$(starship init zsh)"`
+Enter
+Wait
 Type "clear"
 Enter
 Wait
 Sleep 300ms
 Show
 
-# ── Beat 1: Stack branches without waiting for PR #1 ─────────────────────────
-Caption "1. Stack branches — keep shipping while PR #1 is in review"
-Tilt@500ms 3 -5
-Sleep 250ms
-
-Type `echo "fn refresh() {}" > api.rs && st create auth-api -am "Token API"`
+# ── 1. Multi-stack tree at a glance ──────────────────────────────────────────
+Caption "See every stack and what needs restacking"
+Type "st ls"
 Enter
 Wait
 Sleep 500ms
 
-Type `echo "fn login() {}" > ui.rs && st create auth-ui -am "Token UI"`
-Enter
-Wait
-Sleep 500ms
-
-Type `touch tests.rs && st create auth-tests --from auth-api -am "Tests"`
-Enter
-Wait
-Sleep 700ms
-
-# ── Beat 2: Visualize the split stack + zoom in ──────────────────────────────
-Tilt@450ms 0 0
-Caption "2. Visualize your entire split stack at a glance"
-Type "clear && st ls"
-Enter
-Wait
-Sleep 400ms
-
-Zoom@500ms 1.45 20% 24%
+Zoom@500ms 1.24 34% 34%
 Sleep 1.7s
 Zoom@450ms 1.0
 Sleep 300ms
 
-# ── Beat 3: Amend the base PR & auto-restack descendants ─────────────────────
-Caption "3. Amend the base PR — stax rebases every descendant"
-Tilt@450ms 3 5
-Type `st down && echo "// handle expiry" >> api.rs && st m -a`
-Enter
-Wait
-Sleep 600ms
-
-Type "st ls"
-Enter
-Wait
-Sleep 1.0s
-
+# ── 2. Restack the whole stack in one command ────────────────────────────────
+Caption "Restack descendants cleanly in milliseconds"
+Tilt@450ms 3 -5
 Type "st restack --all"
 Enter
 Wait
-Sleep 950ms
+Sleep 900ms
 
 Type "st ls"
 Enter
 Wait
-Sleep 950ms
+Sleep 1.3s
 
-# ── Beat 4: Single-screen stack health snapshot ──────────────────────────────
+# ── 3. Stack health snapshot ─────────────────────────────────────────────────
 Tilt@450ms 0 0
-Caption "4. All clear — run st ss to open & link all 3 PRs"
+Caption "One-screen health check — ready to submit"
 Type "clear && st stats"
 Enter
 Wait
 Sleep 2.1s
 
-# Clean loop reset
 Caption ""
 Sleep 350ms
