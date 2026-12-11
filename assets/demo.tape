@@ -75,8 +75,8 @@ Enter
 Type `st co feature/auth >/dev/null 2>&1`
 Enter
 Wait />$/
-# Keep the cloud glyph in st ls and omit the emoji selector that k7 draws as a box.
-Type `st() { if [[ "$1" == ls ]]; then (setopt pipefail; command st "$@" | sed $'s/\uFE0F//g'); else command st "$@"; fi; }`
+# Replace the color emoji with Hack Nerd Font's cloud and keep its two-cell spacing.
+Type `st() { if [[ "$1" == ls ]]; then (setopt pipefail; command st "$@" | sed $'s/\u2601\uFE0F/\x1b[38;2;245;245;250m\uF0C2 /g'); else command st "$@"; fi; }`
 Enter
 Wait />$/
 Type `eval "$(starship init zsh)"`
