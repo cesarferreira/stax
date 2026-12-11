@@ -37,6 +37,10 @@
             "cmd": "cargo run --",
             "desc": "Run stax from source with arguments"
         },
+        "demo:gif": {
+            "cmd": "k7 assets/demo.tape",
+            "desc": "Regenerate the README demo GIF"
+        },
         "verify": {
             "cmd": ["@fmt", "@check", "@test"],
             "desc": "Full pre-commit gate: format, check + lint, then test"
