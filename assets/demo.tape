@@ -1,5 +1,6 @@
 # stax demo — recorded with k7 (https://github.com/cesarferreira/k7)
 # Re-record from repo root with: robin demo:gif (or k7 assets/demo.tape)
+# On macOS, install the recording font with: brew install --cask font-hack-nerd-font
 
 Output assets/demo.gif
 
@@ -72,6 +73,10 @@ Enter
 Type `echo "edit" > profile_edit.md && st create feature/profile-edit -am "Edit profile" >/dev/null 2>&1`
 Enter
 Type `st co feature/auth >/dev/null 2>&1`
+Enter
+Wait />$/
+# Keep the cloud glyph in st ls and omit the emoji selector that k7 draws as a box.
+Type `st() { if [[ "$1" == ls ]]; then (setopt pipefail; command st "$@" | sed $'s/\uFE0F//g'); else command st "$@"; fi; }`
 Enter
 Wait />$/
 Type `eval "$(starship init zsh)"`
