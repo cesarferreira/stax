@@ -13,9 +13,9 @@ Set Theme "Catppuccin Mocha"
 Set Frame "macos"
 Set Title "project-x"
 Set Background "sonoma"
-Set TypingSpeed 38ms
+Set TypingSpeed 55ms
 Set Easing "ease-in-out"
-Set Transition 450ms
+Set Transition 550ms
 Set CaptionSize 16
 Set WaitPattern "[➜❯]$"
 
@@ -85,36 +85,39 @@ Show
 
 # ── 1. Multi-stack tree at a glance ──────────────────────────────────────────
 Caption "See every stack and what needs restacking"
+Sleep 400ms
 Type "st ls"
 Enter
 Wait
-Sleep 500ms
+Sleep 700ms
 
-Zoom@500ms 1.24 34% 34%
-Sleep 1.7s
-Zoom@450ms 1.0
-Sleep 300ms
+Zoom@650ms 1.24 34% 34%
+Sleep 2.6s
+Zoom@550ms 1.0
+Sleep 500ms
 
 # ── 2. Restack the whole stack in one command ────────────────────────────────
 Caption "Restack descendants cleanly in milliseconds"
-Tilt@450ms 3 -5
+Tilt@550ms 3 -5
+Sleep 400ms
 Type "st restack --all"
 Enter
 Wait
-Sleep 900ms
+Sleep 2.2s
 
 Type "st ls"
 Enter
 Wait
-Sleep 1.3s
+Sleep 2.4s
 
 # ── 3. Stack health snapshot ─────────────────────────────────────────────────
-Tilt@450ms 0 0
+Tilt@550ms 0 0
 Caption "One-screen health check — ready to submit"
+Sleep 400ms
 Type "clear && st stats"
 Enter
 Wait
-Sleep 2.1s
+Sleep 3.2s
 
 Caption ""
-Sleep 350ms
+Sleep 500ms
