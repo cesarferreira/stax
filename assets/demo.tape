@@ -1,5 +1,5 @@
 # stax demo — recorded with k7 (https://github.com/cesarferreira/k7)
-# Re-record from repo root with: k7 assets/demo.tape
+# Re-record from repo root with: robin demo:gif (or k7 assets/demo.tape)
 
 Output assets/demo.gif
 
@@ -82,6 +82,7 @@ Enter
 Wait
 Sleep 300ms
 Show
+Set TypingSpeed 100ms
 
 # ── 1. Multi-stack tree at a glance ──────────────────────────────────────────
 Caption "See every stack and what needs restacking"
@@ -98,7 +99,6 @@ Sleep 500ms
 
 # ── 2. Restack the whole stack in one command ────────────────────────────────
 Caption "Restack descendants cleanly in milliseconds"
-Tilt@550ms 3 -5
 Sleep 400ms
 Type "st restack --all"
 Enter
@@ -111,7 +111,6 @@ Wait
 Sleep 2.4s
 
 # ── 3. Stack health snapshot ─────────────────────────────────────────────────
-Tilt@550ms 0 0
 Caption "One-screen health check — ready to submit"
 Sleep 400ms
 Type "clear && st stats"
