@@ -2654,7 +2654,7 @@ Use --auto-stash-pop or stash/commit changes first.",
                 .repo
                 .config()
                 .ok()?
-                .entries(Some(r"^diff\..*(external|command)$"))
+                .entries(Some(r"^diff\..*(external|command|textconv)$"))
                 .ok()?
                 .next()
                 .is_some()

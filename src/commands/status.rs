@@ -22,11 +22,13 @@ pub(super) fn stack_divergence(
     remote: &str,
 ) -> Vec<Result<(usize, usize)>> {
     let mut pairs = Vec::with_capacity(ordered_branches.len());
-    for name in ordered_branches {
+    for (index, name) in ordered_branches.iter().enumerate() {
         let base = if name == &stack.trunk {
             let upstream = format!("{remote}/{name}");
-            if repo.resolve_ref(&upstream).is_err() && !repo.remote_exists(remote) {
-                debug_assert_eq!(ordered_branches.last(), Some(name));
+            if index + 1 == ordered_branches.len()
+                && repo.resolve_ref(&upstream).is_err()
+                && !repo.remote_exists(remote)
+            {
                 break;
             }
             upstream

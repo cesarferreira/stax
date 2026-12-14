@@ -55,6 +55,15 @@ fn trace_reports_git_subprocess_count_and_total_time() {
         })
         .collect();
     assert_eq!(ranges, ["origin/main...main"], "{stderr}");
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let trunk = status["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["name"] == "main")
+        .unwrap();
+    assert_eq!(trunk["ahead"], 0);
+    assert_eq!(trunk["behind"], 0);
 }
 
 #[test]

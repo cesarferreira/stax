@@ -4490,7 +4490,7 @@ pub(super) fn find_merged_branches(
 }
 
 // Scoped to a single detection pass. Only exact, immutable endpoints can share
-// evidence. A partial match is informational and never authorizes deletion.
+// evidence. Cached overlap only feeds partial-merge notes; deletion still requires covers_pairs.
 #[derive(Default)]
 struct PatchEvidence {
     ranges: HashMap<String, RangeEvidence>,
