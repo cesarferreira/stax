@@ -52,29 +52,27 @@ impl BranchMetadata {
 
     /// Read metadata for a branch from git refs
     pub fn read(repo: &Repository, branch: &str) -> Result<Option<Self>> {
-        match refs::read_metadata(repo, branch)? {
-            Some(json) => {
-                let mut meta: Self = serde_json::from_str(&json)?;
+        refs::read_metadata(repo, branch)?
+            .map(|json| Self::normalize(serde_json::from_str(&json)?, repo))
+            .transpose()
+    }
 
-                // Backward/partial-compatibility guard:
-                // Some historical/broken metadata records may miss parent fields.
-                if meta.parent_branch_name.trim().is_empty() {
-                    meta.parent_branch_name =
-                        refs::read_trunk(repo)?.unwrap_or_else(|| "main".to_string());
-                }
-
-                if meta.parent_branch_revision.trim().is_empty()
-                    && let Ok(parent_ref) =
-                        repo.find_branch(&meta.parent_branch_name, git2::BranchType::Local)
-                    && let Ok(commit) = parent_ref.get().peel_to_commit()
-                {
-                    meta.parent_branch_revision = commit.id().to_string();
-                }
-
-                Ok(Some(meta))
-            }
-            None => Ok(None),
+    pub(crate) fn normalize(mut meta: Self, repo: &Repository) -> Result<Self> {
+        // Backward/partial-compatibility guard:
+        // Some historical/broken metadata records may miss parent fields.
+        if meta.parent_branch_name.trim().is_empty() {
+            meta.parent_branch_name = refs::read_trunk(repo)?.unwrap_or_else(|| "main".to_string());
         }
+
+        if meta.parent_branch_revision.trim().is_empty()
+            && let Ok(parent_ref) =
+                repo.find_branch(&meta.parent_branch_name, git2::BranchType::Local)
+            && let Ok(commit) = parent_ref.get().peel_to_commit()
+        {
+            meta.parent_branch_revision = commit.id().to_string();
+        }
+
+        Ok(meta)
     }
 
     /// Write metadata for a branch to git refs
@@ -106,16 +104,12 @@ impl BranchMetadata {
         }
 
         let parent_ref = repo.find_branch(&self.parent_branch_name, git2::BranchType::Local)?;
-        let current_parent_rev = parent_ref.get().peel_to_commit()?.id().to_string();
-        if current_parent_rev != self.parent_branch_revision {
-            return Ok(true);
-        }
-
-        Ok(!Self::recorded_base_is_reachable(
-            repo,
-            branch,
-            &self.parent_branch_revision,
-        ))
+        let base = parent_ref.get().peel_to_commit()?.id();
+        let tip = repo
+            .find_branch(branch, git2::BranchType::Local)
+            .ok()
+            .and_then(|r| r.get().peel_to_commit().ok());
+        Ok(self.needs_restack_at(repo, tip.as_ref(), base))
     }
 
     /// The boundary this branch's metadata should record when the stored one is stale.
@@ -157,27 +151,26 @@ impl BranchMetadata {
     ///
     /// Conservative: any lookup failure (unknown branch, unparsable or missing revision)
     /// returns `true` so unrelated repo problems never surface as a spurious "needs restack".
-    fn recorded_base_is_reachable(repo: &Repository, branch: &str, revision: &str) -> bool {
-        let Ok(base_oid) = git2::Oid::from_str(revision) else {
-            return true;
-        };
-        let Ok(branch_ref) = repo.find_branch(branch, git2::BranchType::Local) else {
-            return true;
-        };
-        let Ok(branch_oid) = branch_ref.get().peel_to_commit().map(|commit| commit.id()) else {
-            return true;
-        };
-        if branch_oid == base_oid {
+    pub(crate) fn needs_restack_at(
+        &self,
+        repo: &Repository,
+        tip: Option<&git2::Commit<'_>>,
+        base: git2::Oid,
+    ) -> bool {
+        if self.source_remote.is_some() {
+            return false;
+        }
+        if base.to_string() != self.parent_branch_revision {
             return true;
         }
-        if repo
-            .graph_descendant_of(base_oid, branch_oid)
-            .unwrap_or(false)
-        {
-            return true;
-        }
-        repo.graph_descendant_of(branch_oid, base_oid)
-            .unwrap_or(true)
+        let Some(tip) = tip else {
+            return false;
+        };
+        // Test the common direction first: the reverse walk can scan all of trunk.
+        tip.id() != base
+            && !tip.parent_ids().any(|id| id == base)
+            && !repo.graph_descendant_of(tip.id(), base).unwrap_or(true)
+            && !repo.graph_descendant_of(base, tip.id()).unwrap_or(false)
     }
 }
 

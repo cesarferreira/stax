@@ -22,6 +22,31 @@ pub(crate) struct SquashMergedPrefix {
     pub trunk_commit: String,
 }
 
+#[derive(Default)]
+pub(crate) struct TrunkPatches {
+    ids: HashSet<String>,
+    cached_range: Option<String>,
+}
+
+impl TrunkPatches {
+    /// A disk hit can reject a candidate, but never authorize branch removal.
+    pub(crate) fn covers(
+        &mut self,
+        repo: &GitRepo,
+        cwd: &Path,
+        branch: &HashSet<String>,
+    ) -> Result<bool> {
+        if !branch.is_subset(&self.ids) {
+            return Ok(false);
+        }
+        if let Some(range) = &self.cached_range {
+            self.ids = repo.patch_ids_for_range(cwd, range)?;
+            self.cached_range = None;
+        }
+        Ok(branch.is_subset(&self.ids))
+    }
+}
+
 pub struct GitRepo {
     repo: Repository,
 }
@@ -964,8 +989,36 @@ impl GitRepo {
     pub fn commits_ahead_behind(&self, base: &str, head: &str) -> Result<(usize, usize)> {
         let base_oid = Self::resolve_to_oid_in(&self.repo, base)?;
         let head_oid = Self::resolve_to_oid_in(&self.repo, head)?;
+        if head_oid == base_oid {
+            return Ok((0, 0));
+        }
+        if !self.repo.is_shallow()
+            && let Ok(head) = self.repo.find_commit(head_oid)
+            && head.parent_count() == 1
+            && head.parent_id(0)? == base_oid
+        {
+            return Ok((1, 0));
+        }
         let (ahead, behind) = self.repo.graph_ahead_behind(head_oid, base_oid)?;
         Ok((ahead, behind))
+    }
+
+    /// A short single-parent path proves the exact count without a subprocess.
+    /// Stop at merges and bound work on diverged or deep histories.
+    fn linear_distance(&self, base: &str, head: &str) -> Option<usize> {
+        let base = git2::Oid::from_str(base).ok()?;
+        let mut tip = git2::Oid::from_str(head).ok()?;
+        for distance in 0..=16 {
+            if tip == base {
+                return Some(distance);
+            }
+            let commit = self.repo.find_commit(tip).ok()?;
+            if commit.parent_count() != 1 {
+                return None;
+            }
+            tip = commit.parent_id(0).ok()?;
+        }
+        None
     }
 
     /// Get ahead/behind counts for multiple branch pairs.
@@ -974,7 +1027,7 @@ impl GitRepo {
     /// Cache entries self-invalidate when either ref moves (push, rebase, fetch)
     /// because the SHA changes → cache miss → recomputed.
     ///
-    /// For cache misses, runs `git rev-list --left-right --count base...head` in
+    /// For misses outside short linear stacks, runs `git rev-list --left-right --count base...head` in
     /// parallel subprocesses. Git uses the commit-graph file when present (O(1) per
     /// lookup), and even without it its traversal is better optimised than libgit2's
     /// for repos with deep history.
@@ -1012,13 +1065,34 @@ impl GitRepo {
         let mut cache = crate::cache::AheadBehindCache::load(&git_dir);
         let mut results: Vec<Option<(usize, usize)>> = vec![None; pairs.len()];
 
+        // Git may see a different parent graph from the raw commit objects.
+        let raw_parents = std::cell::LazyCell::new(|| {
+            !self.repo.is_shallow()
+                && !self.repo.commondir().join("info/grafts").exists()
+                && std::env::var_os("GIT_GRAFT_FILE").is_none()
+                && std::env::var_os("GIT_REPLACE_REF_BASE").is_none()
+                && self
+                    .repo
+                    .references_glob("refs/replace/*")
+                    .is_ok_and(|mut refs| refs.next().is_none())
+        });
         // Collect indices that need computation (cache misses).
+        let mut cache_dirty = false;
         let mut misses: Vec<(usize, String, String)> = Vec::new();
         for (i, ((base, head), sha_pair)) in pairs.iter().zip(shas.iter()).enumerate() {
             if let Some((base_sha, head_sha)) = sha_pair
                 && let Some(cached) = cache.get(base_sha, head_sha)
             {
                 results[i] = Some(cached);
+                continue;
+            }
+            if let Some((base_sha, head_sha)) = sha_pair
+                && *raw_parents
+                && let Some(ahead) = self.linear_distance(base_sha, head_sha)
+            {
+                results[i] = Some((ahead, 0));
+                cache.set(base_sha, head_sha, ahead, 0);
+                cache_dirty = true;
                 continue;
             }
             misses.push((i, base.clone(), head.clone()));
@@ -1049,7 +1123,6 @@ impl GitRepo {
                     Ok((ahead, behind))
                 });
 
-            let mut cache_dirty = false;
             for ((orig_idx, _, _), result) in misses.iter().zip(computed.iter()) {
                 if let Ok(&val) = result.as_ref() {
                     results[*orig_idx] = Some(val);
@@ -1059,10 +1132,9 @@ impl GitRepo {
                     }
                 }
             }
-
-            if cache_dirty {
-                let _ = cache.save(&git_dir); // best-effort
-            }
+        }
+        if cache_dirty {
+            let _ = cache.save(&git_dir); // best-effort
         }
 
         results
@@ -1073,6 +1145,15 @@ impl GitRepo {
 
     /// Get commit messages between base and head (commits on head not in base)
     pub fn commits_between(&self, base: &str, head: &str) -> Result<Vec<String>> {
+        self.commit_summaries(base, head, usize::MAX)
+    }
+
+    pub(crate) fn commit_summaries(
+        &self,
+        base: &str,
+        head: &str,
+        limit: usize,
+    ) -> Result<Vec<String>> {
         let base_oid = self.resolve_to_oid(base)?;
         let head_oid = self.resolve_to_oid(head)?;
 
@@ -1087,6 +1168,9 @@ impl GitRepo {
                 && let Ok(Some(msg)) = commit.summary()
             {
                 commits.push(msg.to_string());
+                if commits.len() == limit {
+                    break;
+                }
             }
         }
 
@@ -1524,6 +1608,14 @@ impl GitRepo {
     /// thousands of sequential remote fetches. A missing blob returns `Err`, and callers
     /// fall back to the cheaper ancestor/tree-equivalence checks.
     pub(crate) fn patch_ids_for_range(&self, cwd: &Path, range: &str) -> Result<HashSet<String>> {
+        let input = self.patch_input(cwd, range)?;
+        Ok(self
+            .run_patch_id_from_input(cwd, &input)?
+            .into_iter()
+            .collect())
+    }
+
+    fn patch_input(&self, cwd: &Path, range: &str) -> Result<Vec<u8>> {
         let args = ["log", "--format=%H", "-p", "--no-merges", range];
         let output = command::output_no_lazy_fetch(cwd, &args)
             .with_context(|| format!("Failed to run git {}", args.join(" ")))?;
@@ -1536,10 +1628,51 @@ impl GitRepo {
             );
         }
 
-        Ok(self
-            .run_patch_id_from_input(cwd, &output.stdout)?
+        Ok(output.stdout)
+    }
+
+    pub(crate) fn trunk_patches(&self, cwd: &Path, range: &str) -> Result<TrunkPatches> {
+        let input = self.patch_input(cwd, range)?;
+        // Hash Git's actual output, not just the tips: attributes, config, shallow
+        // boundaries and replace refs can all change the patch for a given range.
+        // One slot per first digest byte bounds disk use. Skip tiny inputs.
+        let slot = (input.len() >= 64 * 1024)
+            .then(|| {
+                let digest = git2::Oid::hash_object(git2::ObjectType::Blob, &input)
+                    .ok()?
+                    .to_string();
+                let path = self
+                    .repo
+                    .commondir()
+                    .join("stax/trunk-patches-v1")
+                    .join(&digest[..2]);
+                Some((digest, path))
+            })
+            .flatten();
+        if let Some((digest, path)) = &slot
+            && let Ok((key, ids)) =
+                crate::cache::load_json_unlocked::<(String, HashSet<String>)>(path)
+            && key == *digest
+            && !ids.is_empty()
+        {
+            return Ok(TrunkPatches {
+                ids,
+                cached_range: Some(range.to_owned()),
+            });
+        }
+        let ids: HashSet<_> = self
+            .run_patch_id_from_input(cwd, &input)?
             .into_iter()
-            .collect())
+            .collect();
+        if let Some((digest, path)) = slot
+            && !ids.is_empty()
+        {
+            let _ = crate::cache::store_hint(&path, &(digest, &ids));
+        }
+        Ok(TrunkPatches {
+            ids,
+            cached_range: None,
+        })
     }
 
     /// Find the longest prefix of `branch`'s own commits that already landed on
@@ -2261,6 +2394,23 @@ Use --auto-stash-pop or stash/commit changes first.",
             && let Ok(parent_ref) = self.repo.find_branch(parent_name, BranchType::Local)
             && let Ok(parent_commit) = parent_ref.get().peel_to_commit()
         {
+            if branch_commit.id() == parent_commit.id() {
+                return Ok(commits);
+            }
+            if !self.repo.is_shallow()
+                && branch_commit.parent_count() == 1
+                && branch_commit.parent_id(0)? == parent_commit.id()
+            {
+                return Ok(vec![CommitInfo {
+                    short_hash: branch_commit.id().to_string()[..10].to_owned(),
+                    message: branch_commit
+                        .summary()
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
+                        .to_owned(),
+                }]);
+            }
             revwalk.hide(parent_commit.id())?;
         }
 
@@ -2292,6 +2442,75 @@ Use --auto-stash-pop or stash/commit changes first.",
         let diff = now - commit_ts;
 
         Ok(format_duration(diff))
+    }
+
+    /// Walk only the requested tips. Count shared ancestors once per branch,
+    /// including when two paths through a merge reach the same commit.
+    pub(crate) fn recent_commit_counts(
+        &self,
+        branches: &[String],
+        hours: i64,
+    ) -> Result<Vec<usize>> {
+        if branches.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tips = branches
+            .iter()
+            .map(|b| self.branch_commit(b))
+            .collect::<Result<Vec<_>>>()?;
+        let since = format!("--since={hours} hours ago");
+        let mut args = vec!["rev-list", "--parents", &since];
+        args.extend(tips.iter().map(String::as_str));
+        let output = self.run_git(self.workdir()?, &args)?;
+        anyhow::ensure!(output.status.success(), "git rev-list failed");
+        let graph: HashMap<_, _> = std::str::from_utf8(&output.stdout)?
+            .lines()
+            .map(|line| line.split_once(' ').unwrap_or((line, "")))
+            .collect();
+        // A linear suffix adds one commit per edge. Memoize it regardless of
+        // tip order. At merges walk the union, never add overlapping counts.
+        let mut counts = HashMap::new();
+        let mut path = Vec::new();
+        Ok(tips
+            .iter()
+            .map(|tip| {
+                let mut id = tip.as_str();
+                let mut count = loop {
+                    if let Some(&n) = counts.get(id) {
+                        break n;
+                    }
+                    let Some(&parents) = graph.get(id) else {
+                        break 0;
+                    };
+                    // A replacement ref can introduce a cycle. Fall back to
+                    // the visited-set walk from the original tip in that case.
+                    if parents.contains(' ') || path.len() >= graph.len() {
+                        if path.len() >= graph.len() {
+                            path.clear();
+                            id = tip.as_str();
+                        }
+                        let mut seen = HashSet::new();
+                        let mut pending = vec![id];
+                        while let Some(node) = pending.pop() {
+                            if let Some(parents) = graph.get(node)
+                                && seen.insert(node)
+                            {
+                                pending.extend(parents.split_ascii_whitespace());
+                            }
+                        }
+                        counts.insert(id, seen.len());
+                        break seen.len();
+                    }
+                    path.push(id);
+                    id = parents;
+                };
+                while let Some(node) = path.pop() {
+                    count += 1;
+                    counts.insert(node, count);
+                }
+                count
+            })
+            .collect())
     }
 
     /// Get recent commits on a branch within the last N hours
@@ -2375,6 +2594,15 @@ Use --auto-stash-pop or stash/commit changes first.",
     /// 3. Patch-id provenance — catches single-commit squash/cherry-pick merges even
     ///    after trunk has advanced with unrelated commits
     pub fn is_branch_merged_equivalent_to_trunk(&self, branch: &str) -> Result<bool> {
+        self.is_merged_cached(branch, &mut HashMap::new())
+    }
+
+    /// Share successful trunk scans only within a single classification pass.
+    pub(crate) fn is_merged_cached(
+        &self,
+        branch: &str,
+        trunk_patches: &mut HashMap<String, TrunkPatches>,
+    ) -> Result<bool> {
         if self.is_branch_merged_cheap(branch)?.is_some() {
             return Ok(true);
         }
@@ -2395,18 +2623,21 @@ Use --auto-stash-pop or stash/commit changes first.",
             return Ok(true);
         }
 
-        let trunk_range = format!("{}..{}", merge_base, trunk);
-        let trunk_count = self.rev_list_count(cwd, &trunk_range)?;
-        if trunk_count > Self::PATCH_ID_TRUNK_COMMIT_CAP {
-            return Ok(false);
-        }
-
-        let trunk_patch_ids = self.patch_ids_for_range(cwd, &trunk_range)?;
-        if trunk_patch_ids.is_empty() {
-            return Ok(false);
-        }
-
-        Ok(branch_patch_ids.is_subset(&trunk_patch_ids))
+        // Key and query by immutable endpoints, even if trunk moves mid-pass.
+        let range = format!("{}..{}", merge_base, self.branch_commit(&trunk)?);
+        let ids = match trunk_patches.entry(range) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let ids =
+                    if self.rev_list_count(cwd, entry.key())? > Self::PATCH_ID_TRUNK_COMMIT_CAP {
+                        TrunkPatches::default()
+                    } else {
+                        self.trunk_patches(cwd, entry.key())?
+                    };
+                entry.insert(ids)
+            }
+        };
+        ids.covers(self, cwd, &branch_patch_ids)
     }
 
     /// Return true when two refs have identical trees (no content diff).
@@ -2637,12 +2868,13 @@ Use --auto-stash-pop or stash/commit changes first.",
         let all_branches = self.list_branches()?;
 
         let mut merged = Vec::new();
+        let mut trunk_patches = HashMap::new();
         for branch in all_branches {
             if branch == trunk || branch == current {
                 continue;
             }
             if self
-                .is_branch_merged_equivalent_to_trunk(&branch)
+                .is_merged_cached(&branch, &mut trunk_patches)
                 .unwrap_or(false)
             {
                 merged.push(branch);
@@ -3524,6 +3756,40 @@ mod tests {
             seen.iter().any(|message| message == "Rebasing onto main"),
             "phases: {seen:?}"
         );
+    }
+
+    #[test]
+    fn disk_patch_hits_recheck_positive_matches_and_invalidate_when_trunk_moves() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        run_git(path, &["init", "-b", "main"]);
+        run_git(path, &["config", "user.email", "test@example.com"]);
+        run_git(path, &["config", "user.name", "Test User"]);
+        run_git(path, &["commit", "--allow-empty", "-m", "base"]);
+        run_git(path, &["branch", "base"]);
+        fs::write(path.join("data"), "a line of text\n".repeat(6000)).unwrap();
+        run_git(path, &["add", "data"]);
+        run_git(path, &["commit", "-m", "large patch"]);
+        let repo = GitRepo::open_from_path(path).unwrap();
+        let range = "base..main";
+        let fresh = repo.trunk_patches(path, range).unwrap();
+        let mut cached = repo.trunk_patches(path, range).unwrap();
+        assert!(cached.cached_range.is_some());
+        assert_eq!(fresh.ids, cached.ids);
+        // Simulate a plausible but incorrect positive from the cache.
+        cached.ids.insert("bad".into());
+        assert!(
+            !cached
+                .covers(&repo, path, &HashSet::from(["bad".into()]))
+                .unwrap()
+        );
+        assert!(cached.covers(&repo, path, &fresh.ids).unwrap());
+        fs::write(path.join("more"), "new\n").unwrap();
+        run_git(path, &["add", "more"]);
+        run_git(path, &["commit", "-m", "advance"]);
+        let moved = repo.trunk_patches(path, range).unwrap();
+        assert!(moved.cached_range.is_none());
+        assert_eq!(moved.ids.len(), 2);
     }
 
     #[test]

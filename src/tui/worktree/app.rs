@@ -173,6 +173,7 @@ impl WorktreeApp {
         } else {
             Some(spawn_loader(
                 repo_path.clone(),
+                selected_index,
                 records.iter().map(|record| record.info.clone()).collect(),
             ))
         };
@@ -577,6 +578,7 @@ impl WorktreeApp {
         if !self.records.is_empty() {
             self.loader = Some(spawn_loader(
                 repo_path,
+                self.selected_index,
                 self.records.iter().map(|r| r.info.clone()).collect(),
             ));
         } else {
@@ -585,7 +587,11 @@ impl WorktreeApp {
     }
 }
 
-fn spawn_loader(repo_path: PathBuf, worktrees: Vec<WorktreeInfo>) -> Receiver<LoaderUpdate> {
+fn spawn_loader(
+    repo_path: PathBuf,
+    selected: usize,
+    worktrees: Vec<WorktreeInfo>,
+) -> Receiver<LoaderUpdate> {
     let (sender, receiver) = mpsc::channel();
 
     thread::spawn(move || {
@@ -608,22 +614,25 @@ fn spawn_loader(repo_path: PathBuf, worktrees: Vec<WorktreeInfo>) -> Receiver<Lo
             list_tmux_sessions().map_err(|error| error.to_string()),
         ));
 
-        for (index, worktree) in worktrees.into_iter().enumerate() {
-            match compute_worktree_details(&repo, worktree) {
+        let mut pending: Vec<_> = worktrees.into_iter().enumerate().collect();
+        pending[..=selected].rotate_right(1);
+        for (index, worktree) in pending {
+            let update = match compute_worktree_details(&repo, worktree) {
                 Ok(details) => {
                     let labels = status_labels(&details);
-                    let _ = sender.send(LoaderUpdate::Details {
+                    LoaderUpdate::Details {
                         index,
                         details: Box::new(details),
                         status_labels: labels,
-                    });
+                    }
                 }
-                Err(error) => {
-                    let _ = sender.send(LoaderUpdate::DetailError {
-                        index,
-                        error: error.to_string(),
-                    });
-                }
+                Err(error) => LoaderUpdate::DetailError {
+                    index,
+                    error: error.to_string(),
+                },
+            };
+            if sender.send(update).is_err() {
+                return;
             }
         }
 

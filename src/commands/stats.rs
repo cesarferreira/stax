@@ -1,10 +1,10 @@
 use crate::config::Config;
+use crate::engine::Stack;
 use crate::engine::branch_detect::{
     find_ancestor_merged_branches, find_stale_branches, find_upstream_gone_branches,
     has_unique_commits_since_any_base,
 };
 use crate::engine::stats::{self, CiFacts, HygieneFacts, RepoStats, StatsFacts, WorktreeFact};
-use crate::engine::{Stack, StackSnapshot, TrackedFacts, collect_tracked_facts};
 use crate::forge::ForgeClient;
 use crate::git::GitRepo;
 use crate::progress::LiveTimer;
@@ -23,10 +23,9 @@ const HYGIENE_GONE_REFINE_LIMIT: usize = 32;
 
 pub fn run(json: bool, current: bool, ci: bool) -> Result<()> {
     let repo = GitRepo::open()?;
-    let snapshot = StackSnapshot::load(&repo)?;
-    let stack = snapshot.stack;
-    let current_branch = snapshot.current_branch;
-    let config = Config::load()?;
+    let (stack, tracked) = Stack::load_with_facts(&repo)?;
+    let current_branch = repo.current_branch()?;
+    let config = Config::load_for_repo(repo.workdir()?)?;
 
     let scope = compute_scope(&stack, &current_branch, current);
     let mut scope_vec: Vec<String> = scope.iter().cloned().collect();
@@ -35,7 +34,6 @@ pub fn run(json: bool, current: bool, ci: bool) -> Result<()> {
     let remote_info = RemoteInfo::from_repo(&repo, &config).ok();
     let repo_slug = remote_info.as_ref().map(|r| r.project_path());
     let trunk_divergence = repo.commits_vs_remote_named(config.remote_name(), &stack.trunk);
-    let tracked: TrackedFacts = collect_tracked_facts(&repo, &stack);
 
     let ahead_behind = gather_ahead_behind(&repo, &stack, &scope_vec);
     let (worktrees, dirty_worktrees) = gather_worktree_facts(&repo)?;

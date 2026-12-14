@@ -141,6 +141,13 @@ impl ForgeClient {
         dispatch!(self, create_pr(head, base, title, body, is_draft))
     }
 
+    pub(crate) async fn batch_pr_heads(&self, numbers: Vec<u64>) -> HashMap<u64, PrInfoWithHead> {
+        match self {
+            Self::GitHub(client) => client.batch_pr_heads(numbers).await,
+            _ => HashMap::new(),
+        }
+    }
+
     pub async fn get_pr(&self, number: u64) -> Result<PrInfo> {
         dispatch!(self, get_pr(number))
     }

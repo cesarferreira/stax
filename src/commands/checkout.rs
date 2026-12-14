@@ -545,7 +545,7 @@ fn build_checkout_rows(stack: &Stack, repo: &GitRepo, current: &str) -> Result<V
         return Ok(Vec::new());
     }
 
-    let config = Config::load()?;
+    let config = Config::load_for_repo(repo.workdir()?)?;
     let worktree_glyph = stack_palette::parse_worktree_glyph_mode(&config.display.worktree_glyph);
     let linked_worktrees_by_branch: HashSet<String> = repo
         .list_worktrees()?
@@ -867,7 +867,7 @@ fn parse_pr_number(input: &str) -> Result<Option<u64>> {
 
 /// Checkout branch by PR number
 fn checkout_by_pr(repo: &GitRepo, pr_num: u64, shell_output: bool) -> Result<()> {
-    let config = Config::load()?;
+    let config = Config::load_for_repo(repo.workdir()?)?;
     let remote_info = crate::remote::RemoteInfo::from_repo(repo, &config)?;
 
     // Get PR info including head branch

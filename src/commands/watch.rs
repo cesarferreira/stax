@@ -22,20 +22,20 @@ pub fn run(current_only: bool, interval: Option<u64>, max_iterations: Option<usi
     }
 
     let repo = GitRepo::open()?;
-    let config = Config::load()?;
+    let config = Config::load_for_repo(repo.workdir()?)?;
     let remote_info = RemoteInfo::from_repo(&repo, &config)?;
     let rt = tokio::runtime::Runtime::new()?;
     let _enter = rt.enter();
     let client = ForgeClient::new(&remote_info)?;
 
+    let mut metadata = std::collections::HashMap::new();
     let mut iteration = 0usize;
 
     loop {
         // Reload stack each iteration to pick up local branch changes
-        let stack = Stack::load(&repo)?;
+        let stack = Stack::refresh(&repo, &mut metadata)?;
         let current = repo.current_branch()?;
         let cache_dir = repo.common_git_dir()?;
-        let workdir = repo.workdir()?;
 
         let branches_to_watch: Vec<String> = if current_only {
             stack
@@ -71,11 +71,11 @@ pub fn run(current_only: bool, interval: Option<u64>, max_iterations: Option<usi
         };
 
         // Collect remote branch set for the ☁ indicator
-        let remote_branches: HashSet<String> =
-            remote::get_remote_branches(workdir, config.remote_name())
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
+        let remote_branches = remote::get_existing_remote_branches_from_repo(
+            repo.inner(),
+            config.remote_name(),
+            &stack.branches.keys().cloned().collect::<Vec<_>>(),
+        );
 
         iteration += 1;
 

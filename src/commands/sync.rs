@@ -3667,12 +3667,24 @@ fn refresh_pr_draft_states(
     };
 
     let live_prs = rt.block_on(async {
+        let batch = client
+            .batch_pr_heads(tracked_pr_branches.iter().map(|(_, n)| *n).collect())
+            .await;
         stream::iter(
             tracked_pr_branches
                 .into_iter()
                 .map(|(branch_name, pr_number)| {
                     let client = client.clone();
-                    async move { (branch_name, client.get_pr(pr_number).await.ok()) }
+                    let cached = batch.get(&pr_number).map(|pr| pr.info.clone());
+                    async move {
+                        (
+                            branch_name,
+                            match cached {
+                                Some(info) => Some(info),
+                                None => client.get_pr(pr_number).await.ok(),
+                            },
+                        )
+                    }
                 }),
         )
         .buffer_unordered(PR_METADATA_REFRESH_CONCURRENCY)
@@ -4447,7 +4459,7 @@ pub(super) fn find_merged_branches(
                 continue;
             }
 
-            let trunk_patch_ids = match repo.patch_ids_for_range(workdir, &trunk_range) {
+            let mut trunk_patch_ids = match repo.trunk_patches(workdir, &trunk_range) {
                 Ok(ids) => ids,
                 Err(_) => {
                     for branch in branches {
@@ -4471,7 +4483,11 @@ pub(super) fn find_merged_branches(
                     Ok(ids) => ids,
                     Err(_) => continue,
                 };
-                if branch_patch_ids.is_empty() || branch_patch_ids.is_subset(&trunk_patch_ids) {
+                if branch_patch_ids.is_empty()
+                    || trunk_patch_ids
+                        .covers(repo, workdir, &branch_patch_ids)
+                        .unwrap_or(false)
+                {
                     merged.push(MergedBranchInfo {
                         branch,
                         merge_type: MergeType::SquashMerge,

@@ -24,7 +24,7 @@ pub fn run(
     restack: bool,
 ) -> Result<()> {
     let repo = GitRepo::open()?;
-    let config = Config::load()?;
+    let config = Config::load_for_repo(repo.workdir()?)?;
     let workdir = repo.workdir()?;
     let current = repo.current_branch()?;
 

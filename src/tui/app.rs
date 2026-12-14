@@ -379,8 +379,8 @@ impl App {
     ) -> Result<Self> {
         let repo = GitRepo::open()?;
         let session = RepositorySession::open(repo.workdir()?)?;
-        let repository_snapshot = session.snapshot()?;
         let snapshot = StackSnapshot::load(&repo)?;
+        let repository_snapshot = session.snapshot_from_stack(&repo, &snapshot)?;
         let diff_cache_dir = repo.common_git_dir()?;
         let pane_visibility = TuiStateCache::load(&diff_cache_dir)
             .panes
@@ -448,9 +448,6 @@ impl App {
         } else {
             app.select_current_branch();
         }
-        app.queue_diff_refresh_for_selected();
-        app.queue_ci_refresh_for_selected();
-
         Ok(app)
     }
 
@@ -480,7 +477,7 @@ impl App {
     /// Refresh the branch list from the repository
     pub fn refresh_branches(&mut self) -> Result<()> {
         let snapshot = StackSnapshot::load(&self.repo)?;
-        let repository_snapshot = self.session.snapshot()?;
+        let repository_snapshot = self.session.snapshot_from_stack(&self.repo, &snapshot)?;
         let details_errors = self
             .branches
             .iter()
@@ -529,7 +526,6 @@ impl App {
         }
 
         self.select_current_branch();
-        self.queue_diff_refresh_for_selected();
     }
 
     /// Get the currently selected branch
@@ -674,6 +670,10 @@ impl App {
         self.diff_stat.clear();
         self.patch = PatchView::default();
         self.diff_scroll = 0;
+        self.diff_queued = None;
+        if !self.pane_visibility.patch {
+            return;
+        }
 
         let (branch_name, parent_name) = match self.selected_branch() {
             Some(branch) => match &branch.parent {
@@ -798,6 +798,9 @@ impl App {
         }
 
         self.pane_visibility.set_visible(pane, !currently_visible);
+        if pane == TuiPane::Patch {
+            self.queue_diff_refresh_for_selected();
+        }
         self.ensure_focus_visible();
         self.persist_tui_state();
 
@@ -1003,13 +1006,18 @@ impl App {
             return;
         }
 
-        let requests = self
+        let mut requests = self
             .branches
             .iter()
             .filter(|branch| !branch.is_trunk)
             .map(BranchDisplay::summary)
             .collect::<Vec<_>>();
 
+        if let Some(selected) = self.selected_branch()
+            && let Some(i) = requests.iter().position(|r| r.name == selected.name)
+        {
+            requests[..=i].rotate_right(1);
+        }
         self.branch_details_queued = false;
         self.branch_details_loader = (!requests.is_empty())
             .then(|| spawn_branch_details_loader(self.session.clone(), requests));
@@ -1552,16 +1560,22 @@ fn spawn_branch_details_loader(
     let (sender, receiver) = mpsc::channel();
 
     thread::spawn(move || {
+        let reader = session.branch_detail_reader();
         for request in requests {
             let branch = request.name.clone();
-            let update = match session.branch_details(&request) {
-                Ok(details) => BranchDetailsUpdate::Loaded { branch, details },
+            let update = match &reader {
+                Ok(read) => BranchDetailsUpdate::Loaded {
+                    branch,
+                    details: read(&request),
+                },
                 Err(error) => BranchDetailsUpdate::Unavailable {
                     branch,
                     message: format!("{error:#}"),
                 },
             };
-            let _ = sender.send(update);
+            if sender.send(update).is_err() {
+                return;
+            }
         }
 
         let _ = sender.send(BranchDetailsUpdate::Done);
@@ -1960,6 +1974,17 @@ pub(crate) mod tests {
         assert!(app.selected_diff.is_empty());
         assert!(app.diff_stat.is_empty());
         assert!(!cache_dir.join("stax").join("tui-diff-cache.json").exists());
+    }
+
+    #[test]
+    fn hidden_patch_waits_until_reopened_to_queue_work() {
+        let (_tempdir, repo) = test_repo();
+        let mut app = minimal_app(repo, vec![skeleton_branch("feature", Some("main"), true)]);
+        app.toggle_pane_visibility(TuiPane::Patch);
+        app.select_current_branch();
+        assert!(app.diff_queued.is_none());
+        app.toggle_pane_visibility(TuiPane::Patch);
+        assert!(app.diff_queued.is_some());
     }
 
     #[test]

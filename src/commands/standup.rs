@@ -148,7 +148,7 @@ fn collect_standup_data(all: bool, hours: i64, ci: bool) -> Result<StandupData> 
     let repo = GitRepo::open()?;
     let current = repo.current_branch()?;
     let stack = Stack::load(&repo)?;
-    let config = Config::load()?;
+    let config = Config::load_for_repo(repo.workdir()?)?;
     let remote_info = RemoteInfo::from_repo(&repo, &config).ok();
 
     let branches_to_show: Vec<String> = if all {
@@ -1324,17 +1324,26 @@ fn fetch_ci_failures(
 }
 
 fn get_recent_pushes(repo: &GitRepo, branches: &[String], hours: i64) -> Vec<PushActivity> {
+    // A missing ref must not hide activity on the remaining branches.
+    let counts = repo.recent_commit_counts(branches, hours).ok();
     branches
         .iter()
-        .filter_map(|branch| {
-            repo.recent_branch_activity(branch, hours)
-                .ok()
-                .flatten()
-                .map(|(count, age)| PushActivity {
-                    branch: branch.clone(),
-                    commit_count: count,
-                    age,
-                })
+        .enumerate()
+        .filter_map(|(i, branch)| {
+            let (commit_count, age) = match &counts {
+                Some(counts) if counts[i] == 0 => return None,
+                Some(counts) => (
+                    counts[i],
+                    repo.branch_age(branch)
+                        .unwrap_or_else(|_| "recently".into()),
+                ),
+                None => repo.recent_branch_activity(branch, hours).ok().flatten()?,
+            };
+            Some(PushActivity {
+                branch: branch.clone(),
+                commit_count,
+                age,
+            })
         })
         .collect()
 }

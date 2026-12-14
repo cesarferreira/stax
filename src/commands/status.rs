@@ -4,7 +4,7 @@ use crate::application::{
 use crate::cache::CiCache;
 use crate::commands::stack_palette;
 use crate::config::Config;
-use crate::engine::{Stack, StackSnapshot};
+use crate::engine::Stack;
 use crate::git::GitRepo;
 use crate::progress::LiveTimer;
 use crate::remote::{self, RemoteInfo};
@@ -228,10 +228,9 @@ pub fn run(
     remote_mode: StatusRemoteMode,
 ) -> Result<()> {
     let repo = GitRepo::open()?;
-    let snapshot = StackSnapshot::load(&repo)?;
-    let current = snapshot.current_branch;
-    let stack = snapshot.stack;
-    let config = Config::load()?;
+    let (stack, facts) = Stack::load_with_facts(&repo)?;
+    let current = repo.current_branch()?;
+    let config = Config::load_for_repo(repo.workdir()?)?;
     let worktree_glyph = stack_palette::parse_worktree_glyph_mode(&config.display.worktree_glyph);
     let has_tracked = stack.branches.len() > 1;
     let cache_dir = repo.common_git_dir()?;
@@ -311,7 +310,7 @@ pub fn run(
         config.remote_name(),
         &ordered_branches,
     );
-    let missing_parent_by_branch = collect_missing_parent_branches(&repo, &stack);
+    let missing_parent_by_branch = facts.missing_parent;
 
     // Load CI cache (refresh happens in `stax ci`)
     let cache = CiCache::load(&cache_dir);
@@ -660,7 +659,6 @@ pub fn run(
         .into_iter()
         .filter(|branch| !missing_parent_by_branch.contains_key(branch))
         .collect();
-    let config = Config::load().unwrap_or_default();
     let mut printed_stack_hint = false;
     if !quiet && config.ui.tips && !missing_parent_by_branch.is_empty() {
         println!();
@@ -863,45 +861,84 @@ fn collect_display_branches_with_nesting(
     }
 }
 
-fn collect_missing_parent_branches(repo: &GitRepo, stack: &Stack) -> HashMap<String, String> {
-    crate::engine::collect_tracked_facts(repo, stack).missing_parent
-}
-
 /// Line additions and deletions of each branch against its merge base with its parent.
 fn get_line_diff_stats_many(
     repo: &git2::Repository,
     branch_pairs: &[Option<(String, String)>],
 ) -> Vec<(usize, usize)> {
-    branch_pairs
+    let path = repo.path().join("stax/line-stats-v1.json");
+    let previous: HashMap<String, LineStats> =
+        crate::cache::load_json_unlocked(&path).unwrap_or_default();
+    let mut current = HashMap::new();
+    // Conservatively bypass all diff.* settings: drivers, algorithms and
+    // rename limits can change totals without either commit moving.
+    let cacheable = !repo.is_shallow()
+        && repo.config().is_ok_and(|cfg| {
+            cfg.entries(Some("diff.*"))
+                .is_ok_and(|mut entries| entries.next().is_none())
+        });
+    let mut calculate = |(parent, branch): &(String, String)| -> Option<(usize, usize)> {
+        let parent = repo.revparse_single(parent).ok()?.peel_to_commit().ok()?;
+        let head = repo.revparse_single(branch).ok()?.peel_to_commit().ok()?;
+        let key = format!("{}:{}", parent.id(), head.id());
+        if cacheable
+            && let Some(entry) = previous.get(&key)
+            && entry.uses_default_diff(repo)
+        {
+            current.insert(key, entry.clone());
+            return Some(entry.totals);
+        }
+        let base = if head.parent_ids().any(|id| id == parent.id()) {
+            parent
+        } else {
+            repo.find_commit(repo.merge_base(parent.id(), head.id()).ok()?)
+                .ok()?
+        };
+        let mut diff = repo
+            .diff_tree_to_tree(Some(&base.tree().ok()?), Some(&head.tree().ok()?), None)
+            .ok()?;
+        diff.find_similar(None).ok()?;
+        let stats = diff.stats().ok()?;
+        let totals = (stats.insertions(), stats.deletions());
+        if cacheable && diff.deltas().len() <= 256 {
+            let paths = diff
+                .deltas()
+                .flat_map(|d| [d.old_file(), d.new_file()])
+                .map(|file| Some(file.path()?.to_str()?.to_owned()))
+                .collect::<Option<std::collections::BTreeSet<_>>>();
+            if let Some(paths) = paths {
+                let entry = LineStats { totals, paths };
+                if entry.uses_default_diff(repo) {
+                    current.insert(key, entry);
+                }
+            }
+        }
+        Some(totals)
+    };
+    let results = branch_pairs
         .iter()
-        .map(|pair| {
-            pair.as_ref()
-                .and_then(|(parent, branch)| get_line_diff_stats(repo, parent, branch))
-                .unwrap_or((0, 0))
-        })
-        .collect()
+        .map(|pair| pair.as_ref().and_then(&mut calculate).unwrap_or_default())
+        .collect();
+    // Bound the cache to this snapshot; never cache failures as zeroes.
+    if current != previous {
+        let _ = crate::cache::store_hint(&path, &current);
+    }
+    results
 }
 
-/// In-process equivalent of `git diff --numstat parent...branch` totals.
-fn get_line_diff_stats(
-    repo: &git2::Repository,
-    parent: &str,
-    branch: &str,
-) -> Option<(usize, usize)> {
-    let parent_commit = repo.revparse_single(parent).ok()?.peel_to_commit().ok()?;
-    let branch_commit = repo.revparse_single(branch).ok()?.peel_to_commit().ok()?;
-    let base = repo
-        .merge_base(parent_commit.id(), branch_commit.id())
-        .ok()?;
-    let base_tree = repo.find_commit(base).ok()?.tree().ok()?;
-    let branch_tree = branch_commit.tree().ok()?;
-    let mut diff = repo
-        .diff_tree_to_tree(Some(&base_tree), Some(&branch_tree), None)
-        .ok()?;
-    // `git diff` detects renames by default; without this a moved file counts twice.
-    diff.find_similar(None).ok()?;
-    let stats = diff.stats().ok()?;
-    Some((stats.insertions(), stats.deletions()))
+#[derive(Clone, PartialEq, Serialize, serde::Deserialize)]
+struct LineStats {
+    totals: (usize, usize),
+    paths: std::collections::BTreeSet<String>,
+}
+
+impl LineStats {
+    fn uses_default_diff(&self, repo: &git2::Repository) -> bool {
+        self.paths.iter().all(|path| {
+            repo.get_attr_bytes(path.as_ref(), "diff", Default::default())
+                .is_ok_and(|attr| git2::AttrValue::from_bytes(attr) == git2::AttrValue::Unspecified)
+        })
+    }
 }
 
 #[cfg(test)]
