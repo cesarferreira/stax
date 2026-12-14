@@ -1025,7 +1025,7 @@ impl GitHubClient {
                 .pointer_mut("/data/repository")
                 .and_then(|v| v.as_object_mut())
             else {
-                continue;
+                break;
             };
             if !errors.is_null() {
                 let Some(errors) = errors.as_array() else {
@@ -2673,6 +2673,18 @@ mod tests {
         assert_eq!(result[&1].head_label.as_deref(), Some("fork:topic"));
         assert!(result[&1].info.is_draft);
         assert!(client.batch_pr_heads(vec![1, 1]).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn batch_pr_heads_rejects_data_with_unattributed_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "errors": [{"message":"Repository error"}],
+                "data":{"repository":{"pr1":{"number":1,"state":"OPEN","isDraft":false,"title":"Valid","baseRefName":"main","headRefName":"topic","headRepositoryOwner":{"login":"fork"}}}}
+            }))).expect(1).mount(&server).await;
+        let client = create_test_client(&server).await;
+        assert!(client.batch_pr_heads(vec![1, 2]).await.is_empty());
     }
 
     #[tokio::test]

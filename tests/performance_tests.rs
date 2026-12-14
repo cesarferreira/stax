@@ -17,17 +17,19 @@ fn diff_batches_renames_empty_edges_and_repeated_heads() {
     assert_eq!(trace.matches("git diff-tree --stdin").count(), 1, "{trace}");
     assert!(!trace.contains("git diff --stat"), "{trace}");
     assert!(TestRepo::stdout(&batch).contains("(no changes)"));
-    repo.git(&["config", "diff.renames", "true"])
-        .assert_success();
-    let individual = repo.run_stax(&["--trace", "diff"]);
-    individual.assert_success();
-    assert_eq!(
-        TestRepo::stderr(&individual)
-            .matches("git diff --stat")
-            .count(),
-        4
-    );
-    assert_eq!(batch.stdout, individual.stdout);
+    for (setting, value) in [("diff.algorithm", "patience"), ("diff.renames", "true")] {
+        repo.git(&["config", setting, value]).assert_success();
+        let individual = repo.run_stax(&["--trace", "diff"]);
+        individual.assert_success();
+        assert_eq!(
+            TestRepo::stderr(&individual)
+                .matches("git diff --stat")
+                .count(),
+            4
+        );
+        assert_eq!(batch.stdout, individual.stdout);
+        repo.git(&["config", "--unset", setting]).assert_success();
+    }
 }
 
 #[test]

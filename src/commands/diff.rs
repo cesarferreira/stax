@@ -49,19 +49,20 @@ pub fn run(stack_filter: Option<String>, all: bool) -> Result<()> {
     };
     let mut pairs = Vec::new();
     for branch in &branches {
-        if let Some(parent) = stack.branches[branch].parent.as_deref() {
+        if let Some(parent) = stack.branches.get(branch).and_then(|b| b.parent.as_deref()) {
             pairs.push((parent, branch.as_str()));
         }
     }
+    let branch_count = pairs.len();
     if let Some(top) = aggregate_stack.iter().rev().find(|b| *b != &stack.trunk) {
         pairs.push((&stack.trunk, top));
     }
     let stats = batch_stats(&repo, &pairs);
     for (i, (parent, branch)) in pairs.iter().enumerate() {
-        if i == branches.len() {
+        if i == branch_count {
             println!("\n{}", "Aggregate stack diff".cyan());
         } else {
-            let marker = if stack.branches[*branch].needs_restack {
+            let marker = if stack.branches.get(*branch).is_some_and(|b| b.needs_restack) {
                 " ⟳"
             } else {
                 ""
@@ -101,7 +102,8 @@ pub fn run(stack_filter: Option<String>, all: bool) -> Result<()> {
 fn batch_stats(repo: &GitRepo, pairs: &[(&str, &str)]) -> Option<Vec<String>> {
     use std::fmt::Write;
     let config = repo.inner().config().ok()?;
-    if pairs.len() < 2 || config.get_entry("diff.renames").is_ok() {
+    // diff-tree does not honor all porcelain diff settings (e.g. textconv).
+    if pairs.len() < 2 || config.entries(Some(r"^diff\.")).ok()?.next().is_some() {
         return None;
     }
     let mut input = String::new();

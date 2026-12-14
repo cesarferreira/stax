@@ -275,6 +275,7 @@ pub fn run_validate() -> Result<()> {
         }
     }
 
+    // Only live branches form the graph. Deleted parents are reported above.
     // None means on this walk. Memoize the result even for branches leading
     // into cycles, so every affected starting branch still gets a diagnostic.
     let mut outcomes: HashMap<&str, Option<bool>> = HashMap::new();
