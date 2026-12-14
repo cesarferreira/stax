@@ -120,6 +120,7 @@ impl Stack {
                 let name = meta.parent_branch_name.trim();
                 if !name.is_empty()
                     && name != trunk
+                    // Reuse the resolved parent unless trimming changed the name.
                     && (name != meta.parent_branch_name || parent.is_none())
                     && repo.branch_commit(name).is_err()
                 {

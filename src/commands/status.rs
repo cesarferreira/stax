@@ -870,7 +870,8 @@ fn get_line_diff_stats_many(
     let previous: HashMap<String, LineStats> =
         crate::cache::load_json_unlocked(&path).unwrap_or_default();
     let mut current = HashMap::new();
-    // Custom drivers and rename settings can change the totals.
+    // Conservatively bypass all diff.* settings: drivers, algorithms and
+    // rename limits can change totals without either commit moving.
     let cacheable = !repo.is_shallow()
         && repo.config().is_ok_and(|cfg| {
             cfg.entries(Some("diff.*"))

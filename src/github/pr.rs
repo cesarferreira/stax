@@ -1006,7 +1006,11 @@ impl GitHubClient {
                 "query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {selections} }} }}"
             );
             self.record_api_call("graphql.pr_batch");
-            let Ok(mut data) = self.graphql_data::<serde_json::Value>(serde_json::json!({"query":query,"variables":{"owner":self.owner,"name":self.repo}})).await else { break };
+            let payload = serde_json::json!({"query": query, "variables": {"owner": self.owner, "name": self.repo}});
+            let Ok(mut data) = self.graphql_data::<serde_json::Value>(payload).await else {
+                // A missing PR can fail this group without affecting later aliases.
+                continue;
+            };
             let Some(repo) = data.get_mut("repository").and_then(|v| v.as_object_mut()) else {
                 break;
             };
@@ -2643,6 +2647,29 @@ mod tests {
         assert_eq!(result[&1].head_label.as_deref(), Some("fork:topic"));
         assert!(result[&1].info.is_draft);
         assert!(client.batch_pr_heads(vec![1, 1]).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn batch_pr_heads_continues_after_graphql_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_string_contains("pr1: pullRequest(number: 1)"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "errors": [{"message":"Missing PR"}], "data":{"repository":{"pr1":null}}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST")).and(path("/graphql"))
+            .and(body_string_contains("pr21: pullRequest(number: 21)"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data":{"repository":{"pr21":{"number":21,"state":"OPEN","isDraft":false,"title":"Later","baseRefName":"main","headRefName":"topic","headRepositoryOwner":{"login":"fork"}}}}
+            }))).expect(1).mount(&server).await;
+        let client = create_test_client(&server).await;
+        let result = client.batch_pr_heads((1..=22).collect()).await;
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[&21].head, "topic");
     }
 
     #[tokio::test]
