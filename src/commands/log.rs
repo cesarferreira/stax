@@ -72,7 +72,7 @@ pub fn run(
     let has_tracked = stack.branches.len() > 1;
     let cache_dir = repo.common_git_dir()?;
 
-    let remote_info = RemoteInfo::from_repo(&repo, &config).ok();
+    let remote_info = std::cell::LazyCell::new(|| RemoteInfo::from_repo(&repo, &config).ok());
     let remote_branches = remote::get_existing_remote_branches_from_repo(
         repo.inner(),
         config.remote_name(),

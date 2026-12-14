@@ -29,6 +29,13 @@ pub(crate) struct TrunkPatches {
 }
 
 impl TrunkPatches {
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.ids.contains(id)
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
     /// A non-merge commit whose patch is absent from this trunk range cannot
     /// be the tip of an equivalent branch. Never infer a positive from a tip:
     /// earlier commits may be unique, and empty commits have no patch ID.
@@ -70,6 +77,12 @@ impl TrunkPatches {
         }
         Ok(branch.is_subset(&self.ids))
     }
+}
+
+pub(crate) enum MergeCheck {
+    Merged,
+    NeedsPatches(git2::Oid),
+    Unrelated,
 }
 
 pub struct GitRepo {
@@ -1091,16 +1104,7 @@ impl GitRepo {
         let mut results: Vec<Option<(usize, usize)>> = vec![None; pairs.len()];
 
         // Git may see a different parent graph from the raw commit objects.
-        let raw_parents = std::cell::LazyCell::new(|| {
-            !self.repo.is_shallow()
-                && !self.repo.commondir().join("info/grafts").exists()
-                && std::env::var_os("GIT_GRAFT_FILE").is_none()
-                && std::env::var_os("GIT_REPLACE_REF_BASE").is_none()
-                && self
-                    .repo
-                    .references_glob("refs/replace/*")
-                    .is_ok_and(|mut refs| refs.next().is_none())
-        });
+        let raw_parents = std::cell::LazyCell::new(|| self.raw_history_is_visible());
         // Collect indices that need computation (cache misses).
         let mut cache_dirty = false;
         let mut misses: Vec<(usize, String, String)> = Vec::new();
@@ -1628,19 +1632,70 @@ impl GitRepo {
         branches.sort_by_key(|name| tips.get(name).is_some_and(|tip| parents.contains(tip)));
     }
 
+    /// A direct parent proves there is exactly one commit in base..branch.
+    /// Only used when the raw graph is visible (no grafts or replacements).
+    pub(crate) fn direct_child_tip(&self, base: &str, branch: &str) -> Option<String> {
+        let tip = self
+            .repo
+            .find_branch(branch, BranchType::Local)
+            .ok()?
+            .get()
+            .peel_to_commit()
+            .ok()?;
+        (tip.parent_count() == 1 && tip.parent_id(0).ok()?.to_string() == base)
+            .then(|| tip.id().to_string())
+    }
+
+    /// Scan independent single-commit branches in bounded groups. Only an
+    /// explicit nonmatching patch can rule a tip out; missing/empty entries,
+    /// matches and failed batches still go through the individual check.
+    pub(crate) fn unmatched_siblings(
+        &self,
+        cwd: &Path,
+        base: &str,
+        branches: &[String],
+        trunk: &TrunkPatches,
+    ) -> HashSet<String> {
+        let tips: Vec<_> = branches
+            .iter()
+            .filter_map(|b| self.direct_child_tip(base, b))
+            .collect();
+        let mut missing = HashSet::new();
+        for chunk in tips.chunks(32).filter(|c| c.len() > 1) {
+            let mut args = vec![
+                "log",
+                "--no-walk=unsorted",
+                "--no-merges",
+                "--format=%H",
+                "-p",
+            ];
+            args.extend(chunk.iter().map(String::as_str));
+            let Ok(log) = command::output_no_lazy_fetch(cwd, &args) else {
+                continue;
+            };
+            if !log.status.success() {
+                continue;
+            }
+            let Ok(pairs) = self.run_patch_id_pairs_from_input(cwd, &log.stdout) else {
+                continue;
+            };
+            for (patch, oid) in pairs {
+                if chunk.contains(&oid) && !trunk.contains(&patch) {
+                    missing.insert(oid);
+                }
+            }
+        }
+        missing
+    }
+
     pub(crate) fn branch_patch_pairs(
         &self,
         cwd: &Path,
         base: &str,
-        branch: &str,
+        tip: &str,
         trunk: Option<&TrunkPatches>,
     ) -> Result<Option<Vec<(String, String)>>> {
-        let tip = self
-            .repo
-            .find_branch(branch, BranchType::Local)?
-            .get()
-            .peel_to_commit()?
-            .id();
+        let tip = git2::Oid::from_str(tip)?;
         if trunk.is_some_and(|t| t.missing.contains(&tip)) && tip.to_string() != base {
             return Ok(None);
         }
@@ -2579,46 +2634,88 @@ Use --auto-stash-pop or stash/commit changes first.",
         )))
     }
 
-    /// Check if a branch is merged into trunk
-    pub fn is_branch_merged(&self, branch: &str) -> Result<bool> {
-        let trunk = self.trunk_branch()?;
-        let trunk_commit = self
+    fn raw_history_is_visible(&self) -> bool {
+        !self.repo.is_shallow()
+            && !self.repo.commondir().join("info/grafts").exists()
+            && std::env::var_os("GIT_GRAFT_FILE").is_none()
+            && std::env::var_os("GIT_REPLACE_REF_BASE").is_none()
+            && self
+                .repo
+                .references_glob("refs/replace/*")
+                .is_ok_and(|mut refs| refs.next().is_none())
+    }
+
+    /// Share one trunk tree across the whole read-only classification pass.
+    /// Fall back to Git if object replacement or external diffs can affect it.
+    pub(crate) fn comparison_tree(&self, trunk: &str) -> Option<git2::Tree<'_>> {
+        if !self.raw_history_is_visible()
+            || std::env::var_os("GIT_EXTERNAL_DIFF").is_some()
+            || self
+                .repo
+                .config()
+                .ok()?
+                .entries(Some(r"^diff\..*(external|command|textconv)$"))
+                .ok()?
+                .next()
+                .is_some()
+        {
+            return None;
+        }
+        self.repo
+            .find_branch(trunk, BranchType::Local)
+            .ok()?
+            .get()
+            .peel_to_tree()
+            .ok()
+    }
+
+    /// Resolve ancestry once and reuse the merge base for patch checks.
+    pub(crate) fn patch_candidate(
+        &self,
+        trunk: &str,
+        branch: &str,
+        shared: Option<&git2::Tree<'_>>,
+    ) -> Result<MergeCheck> {
+        let parent = self
             .repo
-            .find_branch(&trunk, BranchType::Local)?
+            .find_branch(trunk, BranchType::Local)?
             .get()
             .peel_to_commit()?;
-        let branch_commit = self
+        let tip = self
             .repo
             .find_branch(branch, BranchType::Local)?
             .get()
             .peel_to_commit()?;
-
-        // Branch is merged if its commit is an ancestor of trunk
-        Ok(self
-            .repo
-            .merge_base(trunk_commit.id(), branch_commit.id())?
-            == branch_commit.id())
-    }
-
-    /// Cheap merge-equivalence checks only (ancestor + identical tree). Returns `Some(())` if
-    /// merged by those signals, `None` if patch-id provenance may still be needed.
-    pub fn is_branch_merged_cheap(&self, branch: &str) -> Result<Option<()>> {
-        if self.is_branch_merged(branch).unwrap_or(false) {
-            return Ok(Some(()));
+        let base = self.repo.merge_base(parent.id(), tip.id());
+        if base.as_ref().is_ok_and(|base| *base == tip.id()) {
+            return Ok(MergeCheck::Merged);
         }
 
-        let trunk = self.trunk_branch()?;
-
-        // Tree-level diff: if the trees are identical the branch is fully merged,
-        // regardless of how many commits were squashed.
-        if self.refs_have_no_diff(&trunk, branch)? {
-            return Ok(Some(()));
+        // Only shortcut *differences*. Never approve deletion based on raw
+        // tree IDs. Submodule-only changes, equal trees, and errors use Git.
+        let different = shared
+            .filter(|tree| tree.id() == parent.tree_id() && tree.id() != tip.tree_id())
+            .is_some_and(|tree| {
+                let Ok(head) = tip.tree() else {
+                    return false;
+                };
+                let mut opts = git2::DiffOptions::new();
+                opts.ignore_submodules(true).skip_binary_check(true);
+                self.repo
+                    .diff_tree_to_tree(Some(tree), Some(&head), Some(&mut opts))
+                    .is_ok_and(|diff| {
+                        diff.deltas().any(|delta| {
+                            delta.old_file().mode() != git2::FileMode::Commit
+                                && delta.new_file().mode() != git2::FileMode::Commit
+                        })
+                    })
+            });
+        if !different && self.refs_have_no_diff(trunk, branch)? {
+            return Ok(MergeCheck::Merged);
         }
-
-        Ok(None)
+        Ok(base.map_or(MergeCheck::Unrelated, MergeCheck::NeedsPatches))
     }
 
-    /// Return true when two refs have no content diff.
     /// Check whether a branch is merged-equivalent to trunk.
     ///
     /// Uses multiple strategies in order:
@@ -2628,7 +2725,7 @@ Use --auto-stash-pop or stash/commit changes first.",
     /// 3. Patch-id provenance — catches single-commit squash/cherry-pick merges even
     ///    after trunk has advanced with unrelated commits
     pub fn is_branch_merged_equivalent_to_trunk(&self, branch: &str) -> Result<bool> {
-        self.is_merged_cached(branch, &mut HashMap::new())
+        self.is_merged_cached(branch, &mut HashMap::new(), None)
     }
 
     /// Share successful trunk scans only within a single classification pass.
@@ -2636,25 +2733,24 @@ Use --auto-stash-pop or stash/commit changes first.",
         &self,
         branch: &str,
         trunk_patches: &mut HashMap<String, TrunkPatches>,
+        shared: Option<&git2::Tree<'_>>,
     ) -> Result<bool> {
-        if self.is_branch_merged_cheap(branch)?.is_some() {
-            return Ok(true);
-        }
-
         let trunk = self.trunk_branch()?;
-
-        // Patch-id provenance: handles the case where trunk has advanced past the
-        // merge point with unrelated commits (tree diff would show false negatives).
-        let merge_base = match self.merge_base(&trunk, branch) {
-            Ok(base) => base,
-            Err(_) => return Ok(false),
+        let merge_base = match self.patch_candidate(&trunk, branch, shared)? {
+            MergeCheck::Merged => return Ok(true),
+            MergeCheck::Unrelated => return Ok(false),
+            MergeCheck::NeedsPatches(base) => base.to_string(),
         };
 
         let cwd = self.workdir()?;
         // Key and query by immutable endpoints, even if trunk moves mid-pass.
         let range = format!("{}..{}", merge_base, self.branch_commit(&trunk)?);
-        let Some(pairs) =
-            self.branch_patch_pairs(cwd, &merge_base, branch, trunk_patches.get(&range))?
+        let Some(pairs) = self.branch_patch_pairs(
+            cwd,
+            &merge_base,
+            &self.branch_commit(branch)?,
+            trunk_patches.get(&range),
+        )?
         else {
             return Ok(false);
         };
@@ -2911,7 +3007,7 @@ Use --auto-stash-pop or stash/commit changes first.",
                 continue;
             }
             if self
-                .is_merged_cached(&branch, &mut trunk_patches)
+                .is_merged_cached(&branch, &mut trunk_patches, None)
                 .unwrap_or(false)
             {
                 merged.push(branch);

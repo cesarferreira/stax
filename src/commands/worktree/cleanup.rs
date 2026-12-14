@@ -345,7 +345,7 @@ fn classify_candidate(
         return Ok(None);
     };
 
-    if repo.is_merged_cached(branch, trunk_patches)? {
+    if repo.is_merged_cached(branch, trunk_patches, None)? {
         Ok(Some(CleanupKind::ManagedMerged))
     } else {
         Ok(None)

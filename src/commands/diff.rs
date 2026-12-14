@@ -97,13 +97,38 @@ pub fn run(stack_filter: Option<String>, all: bool) -> Result<()> {
     Ok(())
 }
 
+/// diff-tree ignores some porcelain settings. Only allow known presentation
+/// options that cannot affect --stat; count-only callers can also ignore widths.
+pub(super) fn compatible_diff_config(repo: &git2::Repository, extra: &[&str]) -> bool {
+    let Ok(cfg) = repo.config() else {
+        return false;
+    };
+    let Ok(mut entries) = cfg.entries(Some(r"^diff[.]")) else {
+        return false;
+    };
+    while let Some(entry) = entries.next() {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let Ok(key) = entry.name() else {
+            return false;
+        };
+        if !matches!(
+            key,
+            "diff.colormoved" | "diff.colormovedws" | "diff.mnemonicprefix" | "diff.noprefix"
+        ) && !extra.contains(&key)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// With --always even empty comparisons get a header. Require exactly the
 /// requested sequence (including repeated heads), or fall back to git diff.
 fn batch_stats(repo: &GitRepo, pairs: &[(&str, &str)]) -> Option<Vec<String>> {
     use std::fmt::Write;
-    let config = repo.inner().config().ok()?;
-    // diff-tree does not honor all porcelain diff settings (e.g. textconv).
-    if pairs.len() < 2 || config.entries(Some(r"^diff\.")).ok()?.next().is_some() {
+    if pairs.len() < 2 || !compatible_diff_config(repo.inner(), &[]) {
         return None;
     }
     let mut input = String::new();
