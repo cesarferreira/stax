@@ -968,13 +968,31 @@ impl GitRepo {
         Ok((ahead, behind))
     }
 
+    /// A short single-parent path proves the exact count without a subprocess.
+    /// Stop at merges and bound work on diverged or deep histories.
+    fn linear_distance(&self, base: &str, head: &str) -> Option<usize> {
+        let base = git2::Oid::from_str(base).ok()?;
+        let mut tip = git2::Oid::from_str(head).ok()?;
+        for distance in 0..=16 {
+            if tip == base {
+                return Some(distance);
+            }
+            let commit = self.repo.find_commit(tip).ok()?;
+            if commit.parent_count() != 1 {
+                return None;
+            }
+            tip = commit.parent_id(0).ok()?;
+        }
+        None
+    }
+
     /// Get ahead/behind counts for multiple branch pairs.
     ///
     /// Results are cached by (base_sha, head_sha) in `.git/stax/ahead-behind-cache.json`.
     /// Cache entries self-invalidate when either ref moves (push, rebase, fetch)
     /// because the SHA changes → cache miss → recomputed.
     ///
-    /// For cache misses, runs `git rev-list --left-right --count base...head` in
+    /// For misses outside short linear stacks, runs `git rev-list --left-right --count base...head` in
     /// parallel subprocesses. Git uses the commit-graph file when present (O(1) per
     /// lookup), and even without it its traversal is better optimised than libgit2's
     /// for repos with deep history.
@@ -1012,13 +1030,34 @@ impl GitRepo {
         let mut cache = crate::cache::AheadBehindCache::load(&git_dir);
         let mut results: Vec<Option<(usize, usize)>> = vec![None; pairs.len()];
 
+        // Git may see a different parent graph from the raw commit objects.
+        let raw_parents = std::cell::LazyCell::new(|| {
+            !self.repo.is_shallow()
+                && !self.repo.commondir().join("info/grafts").exists()
+                && std::env::var_os("GIT_GRAFT_FILE").is_none()
+                && std::env::var_os("GIT_REPLACE_REF_BASE").is_none()
+                && self
+                    .repo
+                    .references_glob("refs/replace/*")
+                    .is_ok_and(|mut refs| refs.next().is_none())
+        });
         // Collect indices that need computation (cache misses).
+        let mut cache_dirty = false;
         let mut misses: Vec<(usize, String, String)> = Vec::new();
         for (i, ((base, head), sha_pair)) in pairs.iter().zip(shas.iter()).enumerate() {
             if let Some((base_sha, head_sha)) = sha_pair
                 && let Some(cached) = cache.get(base_sha, head_sha)
             {
                 results[i] = Some(cached);
+                continue;
+            }
+            if let Some((base_sha, head_sha)) = sha_pair
+                && *raw_parents
+                && let Some(ahead) = self.linear_distance(base_sha, head_sha)
+            {
+                results[i] = Some((ahead, 0));
+                cache.set(base_sha, head_sha, ahead, 0);
+                cache_dirty = true;
                 continue;
             }
             misses.push((i, base.clone(), head.clone()));
@@ -1049,7 +1088,6 @@ impl GitRepo {
                     Ok((ahead, behind))
                 });
 
-            let mut cache_dirty = false;
             for ((orig_idx, _, _), result) in misses.iter().zip(computed.iter()) {
                 if let Ok(&val) = result.as_ref() {
                     results[*orig_idx] = Some(val);
@@ -1059,10 +1097,9 @@ impl GitRepo {
                     }
                 }
             }
-
-            if cache_dirty {
-                let _ = cache.save(&git_dir); // best-effort
-            }
+        }
+        if cache_dirty {
+            let _ = cache.save(&git_dir); // best-effort
         }
 
         results
@@ -2294,6 +2331,48 @@ Use --auto-stash-pop or stash/commit changes first.",
         Ok(format_duration(diff))
     }
 
+    /// Walk only the requested tips. Count shared ancestors once per branch,
+    /// including when two paths through a merge reach the same commit.
+    pub(crate) fn recent_commit_counts(
+        &self,
+        branches: &[String],
+        hours: i64,
+    ) -> Result<Vec<usize>> {
+        if branches.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tips = branches
+            .iter()
+            .map(|b| self.branch_commit(b))
+            .collect::<Result<Vec<_>>>()?;
+        let since = format!("--since={hours} hours ago");
+        let mut args = vec!["rev-list", "--parents", &since];
+        args.extend(tips.iter().map(String::as_str));
+        let output = self.run_git(self.workdir()?, &args)?;
+        anyhow::ensure!(output.status.success(), "git rev-list failed");
+        let graph: HashMap<_, _> = std::str::from_utf8(&output.stdout)?
+            .lines()
+            .map(|line| line.split_once(' ').unwrap_or((line, "")))
+            .collect();
+        let mut seen = HashSet::new();
+        let mut pending = Vec::new();
+        Ok(tips
+            .iter()
+            .map(|tip| {
+                seen.clear();
+                pending.push(tip.as_str());
+                while let Some(id) = pending.pop() {
+                    if let Some(parents) = graph.get(id)
+                        && seen.insert(id)
+                    {
+                        pending.extend(parents.split_ascii_whitespace());
+                    }
+                }
+                seen.len()
+            })
+            .collect())
+    }
+
     /// Get recent commits on a branch within the last N hours
     /// Returns (branch_name, commit_count, most_recent_age)
     pub fn recent_branch_activity(
@@ -2375,6 +2454,15 @@ Use --auto-stash-pop or stash/commit changes first.",
     /// 3. Patch-id provenance — catches single-commit squash/cherry-pick merges even
     ///    after trunk has advanced with unrelated commits
     pub fn is_branch_merged_equivalent_to_trunk(&self, branch: &str) -> Result<bool> {
+        self.is_merged_cached(branch, &mut HashMap::new())
+    }
+
+    /// Share successful trunk scans only within a single classification pass.
+    pub(crate) fn is_merged_cached(
+        &self,
+        branch: &str,
+        trunk_patches: &mut HashMap<String, HashSet<String>>,
+    ) -> Result<bool> {
         if self.is_branch_merged_cheap(branch)?.is_some() {
             return Ok(true);
         }
@@ -2395,18 +2483,21 @@ Use --auto-stash-pop or stash/commit changes first.",
             return Ok(true);
         }
 
-        let trunk_range = format!("{}..{}", merge_base, trunk);
-        let trunk_count = self.rev_list_count(cwd, &trunk_range)?;
-        if trunk_count > Self::PATCH_ID_TRUNK_COMMIT_CAP {
-            return Ok(false);
-        }
-
-        let trunk_patch_ids = self.patch_ids_for_range(cwd, &trunk_range)?;
-        if trunk_patch_ids.is_empty() {
-            return Ok(false);
-        }
-
-        Ok(branch_patch_ids.is_subset(&trunk_patch_ids))
+        // Key and query by immutable endpoints, even if trunk moves mid-pass.
+        let range = format!("{}..{}", merge_base, self.branch_commit(&trunk)?);
+        let ids = match trunk_patches.entry(range) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let ids =
+                    if self.rev_list_count(cwd, entry.key())? > Self::PATCH_ID_TRUNK_COMMIT_CAP {
+                        HashSet::new()
+                    } else {
+                        self.patch_ids_for_range(cwd, entry.key())?
+                    };
+                entry.insert(ids)
+            }
+        };
+        Ok(branch_patch_ids.is_subset(ids))
     }
 
     /// Return true when two refs have identical trees (no content diff).
@@ -2637,12 +2728,13 @@ Use --auto-stash-pop or stash/commit changes first.",
         let all_branches = self.list_branches()?;
 
         let mut merged = Vec::new();
+        let mut trunk_patches = HashMap::new();
         for branch in all_branches {
             if branch == trunk || branch == current {
                 continue;
             }
             if self
-                .is_branch_merged_equivalent_to_trunk(&branch)
+                .is_merged_cached(&branch, &mut trunk_patches)
                 .unwrap_or(false)
             {
                 merged.push(branch);

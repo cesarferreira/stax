@@ -222,12 +222,13 @@ fn build_plan(repo: &GitRepo, config: &Config, force: bool, dry_run: bool) -> Re
     let mut blocked = Vec::new();
     let mut ignored = 0usize;
 
+    let mut trunk_patches = std::collections::HashMap::new();
     for detail in details {
         if detail.info.is_prunable {
             continue;
         }
 
-        let Some(kind) = classify_candidate(repo, &detail)? else {
+        let Some(kind) = classify_candidate(repo, &detail, &mut trunk_patches)? else {
             ignored += 1;
             continue;
         };
@@ -326,6 +327,7 @@ fn stale_entry_from(worktree: &crate::git::repo::WorktreeInfo) -> StaleEntry {
 fn classify_candidate(
     repo: &GitRepo,
     detail: &crate::commands::worktree::shared::WorktreeDetails,
+    trunk_patches: &mut std::collections::HashMap<String, HashSet<String>>,
 ) -> Result<Option<CleanupKind>> {
     if detail.info.is_main || detail.info.is_prunable {
         return Ok(None);
@@ -343,7 +345,7 @@ fn classify_candidate(
         return Ok(None);
     };
 
-    if repo.is_branch_merged_equivalent_to_trunk(branch)? {
+    if repo.is_merged_cached(branch, trunk_patches)? {
         Ok(Some(CleanupKind::ManagedMerged))
     } else {
         Ok(None)

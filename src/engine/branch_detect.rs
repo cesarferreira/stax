@@ -126,13 +126,14 @@ pub fn find_merged_branches_all(
     // comparing patch ids: a branch whose patches are all present in trunk is
     // integrated even though it is not an ancestor.
     let already_merged: HashSet<String> = merged.iter().map(|m| m.branch.clone()).collect();
+    let mut trunk_patches = std::collections::HashMap::new();
     for branch in repo.list_branches()? {
         if branch == trunk || already_merged.contains(&branch) {
             continue;
         }
         // Conservative: only classify when patch equivalence is unambiguous.
         if repo
-            .is_branch_merged_equivalent_to_trunk(&branch)
+            .is_merged_cached(&branch, &mut trunk_patches)
             .unwrap_or(false)
         {
             merged.push(MergedBranchInfo {
