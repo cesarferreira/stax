@@ -870,12 +870,31 @@ fn get_line_diff_stats_many(
     let previous: HashMap<String, LineStats> =
         crate::cache::load_json_unlocked(&path).unwrap_or_default();
     let mut current = HashMap::new();
-    // Conservatively bypass all diff.* settings: drivers, algorithms and
-    // rename limits can change totals without either commit moving.
+    // Only ignore display settings. Drivers, algorithms, rename limits and
+    // unknown keys may affect totals without either commit moving.
     let cacheable = !repo.is_shallow()
         && repo.config().is_ok_and(|cfg| {
-            cfg.entries(Some("diff.*"))
-                .is_ok_and(|mut entries| entries.next().is_none())
+            let Ok(mut entries) = cfg.entries(Some(r"^diff.")) else {
+                return false;
+            };
+            while let Some(entry) = entries.next() {
+                let Ok(entry) = entry else {
+                    return false;
+                };
+                if !matches!(
+                    entry.name(),
+                    Ok("diff.colormoved"
+                        | "diff.colormovedws"
+                        | "diff.mnemonicprefix"
+                        | "diff.noprefix"
+                        | "diff.statgraphwidth"
+                        | "diff.statnamewidth"
+                        | "diff.statwidth")
+                ) {
+                    return false;
+                }
+            }
+            true
         });
     let mut calculate = |(parent, branch): &(String, String)| -> Option<(usize, usize)> {
         let parent = repo.revparse_single(parent).ok()?.peel_to_commit().ok()?;

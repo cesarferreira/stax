@@ -15,7 +15,10 @@ defaults with `STAX_BENCH_STACK_SIZES="10 25"`, `STAX_BENCH_RUNS=20`, or
 branches instead of a chain, and `STAX_BENCH_TRUNK_DEPTH=1000` for deeper
 history. Result names include layout, depth, size, and cache condition.
 Use global `--trace` on any normal command to
-print each instrumented Git subprocess plus total Git and wall time:
+print each instrumented Git subprocess plus total Git and wall time. This
+includes batched diff statistics, patch-ID scans and branch classification.
+Trace output goes to stderr and does not include stdin payloads. Counts cover
+instrumented commands, not Git processes launched by hooks or external tools:
 
 ```bash
 st --trace status --json >/dev/null

@@ -132,6 +132,10 @@ impl BranchMetadata {
             .peel_to_commit()
             .ok()?
             .id();
+        // The merge base cannot be a strict descendant of the parent itself.
+        if stored == parent {
+            return None;
+        }
         let tip = repo
             .find_branch(branch, git2::BranchType::Local)
             .ok()?

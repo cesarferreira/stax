@@ -2,7 +2,6 @@ use anyhow::{Context, Result};
 use git2::{BranchType, Repository};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,9 +25,34 @@ pub(crate) struct SquashMergedPrefix {
 pub(crate) struct TrunkPatches {
     ids: HashSet<String>,
     cached_range: Option<String>,
+    missing: HashSet<git2::Oid>,
 }
 
 impl TrunkPatches {
+    /// A non-merge commit whose patch is absent from this trunk range cannot
+    /// be the tip of an equivalent branch. Never infer a positive from a tip:
+    /// earlier commits may be unique, and empty commits have no patch ID.
+    pub(crate) fn covers_pairs(
+        &mut self,
+        repo: &GitRepo,
+        cwd: &Path,
+        pairs: Vec<(String, String)>,
+    ) -> Result<bool> {
+        if pairs.is_empty() {
+            return Ok(true);
+        }
+        let mut patches = HashSet::new();
+        for (patch, commit) in pairs {
+            if !self.ids.contains(&patch)
+                && let Ok(oid) = git2::Oid::from_str(&commit)
+            {
+                self.missing.insert(oid);
+            }
+            patches.insert(patch);
+        }
+        self.covers(repo, cwd, &patches)
+    }
+
     /// A disk hit can reject a candidate, but never authorize branch removal.
     pub(crate) fn covers(
         &mut self,
@@ -42,6 +66,7 @@ impl TrunkPatches {
         if let Some(range) = &self.cached_range {
             self.ids = repo.patch_ids_for_range(cwd, range)?;
             self.cached_range = None;
+            self.missing.clear();
         }
         Ok(branch.is_subset(&self.ids))
     }
@@ -1532,36 +1557,8 @@ impl GitRepo {
         cwd: &Path,
         input: &[u8],
     ) -> Result<Vec<(String, String)>> {
-        let mut patch_id = Command::new("git")
-            .args(["patch-id", "--stable"])
-            .current_dir(cwd)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
+        let output = command::output_with_input(cwd, &["patch-id", "--stable"], input)
             .context("Failed to run git patch-id --stable")?;
-
-        // Write stdin on a background thread to avoid a deadlock: git patch-id
-        // buffers output as it reads input. If its stdout pipe fills up before
-        // we start reading stdout, both processes stall (git patch-id can't
-        // write, so it stops reading, so write_all blocks forever). Spawning a
-        // writer thread lets us drain stdout on the main thread concurrently.
-        let input = input.to_vec();
-        let mut stdin = patch_id.stdin.take().context("Failed to open stdin")?;
-        let writer = std::thread::spawn(move || -> std::io::Result<()> {
-            stdin.write_all(&input)?;
-            // Drop stdin here so git patch-id sees EOF and flushes output.
-            Ok(())
-        });
-
-        let output = patch_id
-            .wait_with_output()
-            .context("Failed to read git patch-id output")?;
-
-        writer
-            .join()
-            .map_err(|_| anyhow::anyhow!("stdin writer thread panicked"))?
-            .context("Failed to write to git patch-id stdin")?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -1615,6 +1612,42 @@ impl GitRepo {
             .collect())
     }
 
+    /// Visit leaves first so their patch scans also cover the lower tips.
+    /// Only a scheduling hint: absent branches and forks use normal checks.
+    pub(crate) fn prioritize_patch_tips(&self, branches: &mut [String]) {
+        let mut tips = HashMap::new();
+        let mut parents = HashSet::new();
+        for name in branches.iter() {
+            if let Ok(branch) = self.repo.find_branch(name, BranchType::Local)
+                && let Ok(tip) = branch.get().peel_to_commit()
+            {
+                parents.extend(tip.parent_ids());
+                tips.insert(name.clone(), tip.id());
+            }
+        }
+        branches.sort_by_key(|name| tips.get(name).is_some_and(|tip| parents.contains(tip)));
+    }
+
+    pub(crate) fn branch_patch_pairs(
+        &self,
+        cwd: &Path,
+        base: &str,
+        branch: &str,
+        trunk: Option<&TrunkPatches>,
+    ) -> Result<Option<Vec<(String, String)>>> {
+        let tip = self
+            .repo
+            .find_branch(branch, BranchType::Local)?
+            .get()
+            .peel_to_commit()?
+            .id();
+        if trunk.is_some_and(|t| t.missing.contains(&tip)) && tip.to_string() != base {
+            return Ok(None);
+        }
+        let input = self.patch_input(cwd, &format!("{base}..{tip}"))?;
+        self.run_patch_id_pairs_from_input(cwd, &input).map(Some)
+    }
+
     fn patch_input(&self, cwd: &Path, range: &str) -> Result<Vec<u8>> {
         let args = ["log", "--format=%H", "-p", "--no-merges", range];
         let output = command::output_no_lazy_fetch(cwd, &args)
@@ -1658,6 +1691,7 @@ impl GitRepo {
             return Ok(TrunkPatches {
                 ids,
                 cached_range: Some(range.to_owned()),
+                missing: HashSet::new(),
             });
         }
         let ids: HashSet<_> = self
@@ -1671,7 +1705,7 @@ impl GitRepo {
         }
         Ok(TrunkPatches {
             ids,
-            cached_range: None,
+            ..Default::default()
         })
     }
 
@@ -2617,14 +2651,16 @@ Use --auto-stash-pop or stash/commit changes first.",
         };
 
         let cwd = self.workdir()?;
-        let branch_range = format!("{}..{}", merge_base, branch);
-        let branch_patch_ids = self.patch_ids_for_range(cwd, &branch_range)?;
-        if branch_patch_ids.is_empty() {
-            return Ok(true);
-        }
-
         // Key and query by immutable endpoints, even if trunk moves mid-pass.
         let range = format!("{}..{}", merge_base, self.branch_commit(&trunk)?);
+        let Some(pairs) =
+            self.branch_patch_pairs(cwd, &merge_base, branch, trunk_patches.get(&range))?
+        else {
+            return Ok(false);
+        };
+        if pairs.is_empty() {
+            return Ok(true);
+        }
         let ids = match trunk_patches.entry(range) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -2637,7 +2673,7 @@ Use --auto-stash-pop or stash/commit changes first.",
                 entry.insert(ids)
             }
         };
-        ids.covers(self, cwd, &branch_patch_ids)
+        ids.covers_pairs(self, cwd, pairs)
     }
 
     /// Return true when two refs have identical trees (no content diff).
@@ -2865,7 +2901,8 @@ Use --auto-stash-pop or stash/commit changes first.",
     pub fn merged_branches(&self) -> Result<Vec<String>> {
         let trunk = self.trunk_branch()?;
         let current = self.current_branch()?;
-        let all_branches = self.list_branches()?;
+        let mut all_branches = self.list_branches()?;
+        self.prioritize_patch_tips(&mut all_branches);
 
         let mut merged = Vec::new();
         let mut trunk_patches = HashMap::new();

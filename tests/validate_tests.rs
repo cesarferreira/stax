@@ -2,6 +2,40 @@ use crate::common;
 use common::{OutputAssertions, TestRepo};
 
 #[test]
+fn validate_reports_cycles_including_descendants_and_invalid_json() {
+    let repo = TestRepo::new();
+    let branches = repo.create_stack(&["cycle-a", "cycle-b", "cycle-child", "broken"]);
+    let metadata = serde_json::json!({"parentBranchName":branches[1],"parentBranchRevision":repo.get_commit_sha(&branches[1])});
+    for (name, data) in [
+        (&branches[0], metadata.to_string()),
+        (&branches[3], "invalid".to_string()),
+    ] {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), data).unwrap();
+        let hash = repo.git(&["hash-object", "-w", file.path().to_str().unwrap()]);
+        hash.assert_success();
+        repo.git(&[
+            "update-ref",
+            &metadata_ref(name),
+            TestRepo::stdout(&hash).trim(),
+        ])
+        .assert_success();
+    }
+    let output = repo.run_stax(&["validate"]);
+    assert!(!output.status.success());
+    let stdout = TestRepo::stdout(&output);
+    assert_eq!(
+        stdout.matches("Cycle detected involving").count(),
+        3,
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("1 branch(es) with invalid metadata"),
+        "{stdout}"
+    );
+}
+
+#[test]
 fn test_validate_healthy_stack() {
     let repo = TestRepo::new();
 
