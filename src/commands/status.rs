@@ -13,6 +13,35 @@ use colored::Colorize;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
+/// Status and checkout append trunk last; an absent upstream has zero
+/// divergence. Don't spawn Git to count a range known not to exist.
+pub(super) fn stack_divergence(
+    repo: &GitRepo,
+    stack: &Stack,
+    ordered_branches: &[String],
+    remote: &str,
+) -> Vec<Result<(usize, usize)>> {
+    let mut pairs = Vec::with_capacity(ordered_branches.len());
+    for name in ordered_branches {
+        let base = if name == &stack.trunk {
+            let upstream = format!("{remote}/{name}");
+            if repo.resolve_ref(&upstream).is_err() && !repo.remote_exists(remote) {
+                debug_assert_eq!(ordered_branches.last(), Some(name));
+                break;
+            }
+            upstream
+        } else {
+            stack
+                .branches
+                .get(name)
+                .and_then(|b| b.parent.clone())
+                .unwrap_or_else(|| stack.trunk.clone())
+        };
+        pairs.push((base, name.clone()));
+    }
+    repo.commits_ahead_behind_many(&pairs)
+}
+
 /// Represents a branch in the display with its column position
 struct DisplayBranch {
     name: String,
@@ -235,7 +264,7 @@ pub fn run(
     let has_tracked = stack.branches.len() > 1;
     let cache_dir = repo.common_git_dir()?;
 
-    let remote_info = RemoteInfo::from_repo(&repo, &config).ok();
+    let remote_info = std::cell::LazyCell::new(|| RemoteInfo::from_repo(&repo, &config).ok());
 
     // By default show all branches. Use --current to show only current stack.
     let allowed_branches = if let Some(ref filter) = stack_filter {
@@ -330,22 +359,7 @@ pub fn run(
     let mut branch_status_map: HashMap<String, BranchStatusJson> = HashMap::new();
     let linked_worktrees_by_branch: HashMap<String, String> =
         repo.linked_worktree_names_by_branch()?;
-    let ahead_behind_pairs = ordered_branches
-        .iter()
-        .map(|name| {
-            let base = if name == &stack.trunk {
-                format!("{}/{}", config.remote_name(), name)
-            } else {
-                stack
-                    .branches
-                    .get(name)
-                    .and_then(|b| b.parent.clone())
-                    .unwrap_or_else(|| stack.trunk.clone())
-            };
-            (base, name.clone())
-        })
-        .collect::<Vec<_>>();
-    let ahead_behind = repo.commits_ahead_behind_many(&ahead_behind_pairs);
+    let ahead_behind = stack_divergence(&repo, &stack, &ordered_branches, config.remote_name());
     let line_diff_pairs = ordered_branches
         .iter()
         .map(|name| {
@@ -357,7 +371,13 @@ pub fn run(
         })
         .collect::<Vec<_>>();
     let line_diff_stats = if json {
-        get_line_diff_stats_many(repo.inner(), &line_diff_pairs)
+        get_line_diff_stats_many(
+            repo.inner(),
+            &line_diff_pairs,
+            allowed_branches
+                .as_ref()
+                .map(|_| stack.branches.len().saturating_mul(2)),
+        )
     } else {
         vec![(0, 0); ordered_branches.len()]
     };
@@ -865,37 +885,21 @@ fn collect_display_branches_with_nesting(
 fn get_line_diff_stats_many(
     repo: &git2::Repository,
     branch_pairs: &[Option<(String, String)>],
+    filtered_limit: Option<usize>,
 ) -> Vec<(usize, usize)> {
     let path = repo.path().join("stax/line-stats-v1.json");
     let previous: HashMap<String, LineStats> =
         crate::cache::load_json_unlocked(&path).unwrap_or_default();
     let mut current = HashMap::new();
-    // Only ignore display settings. Drivers, algorithms, rename limits and
-    // unknown keys may affect totals without either commit moving.
     let cacheable = !repo.is_shallow()
-        && repo.config().is_ok_and(|cfg| {
-            let Ok(mut entries) = cfg.entries(Some(r"^diff.")) else {
-                return false;
-            };
-            while let Some(entry) = entries.next() {
-                let Ok(entry) = entry else {
-                    return false;
-                };
-                if !matches!(
-                    entry.name(),
-                    Ok("diff.colormoved"
-                        | "diff.colormovedws"
-                        | "diff.mnemonicprefix"
-                        | "diff.noprefix"
-                        | "diff.statgraphwidth"
-                        | "diff.statnamewidth"
-                        | "diff.statwidth")
-                ) {
-                    return false;
-                }
-            }
-            true
-        });
+        && super::diff::compatible_diff_config(
+            repo,
+            &[
+                "diff.statgraphwidth",
+                "diff.statnamewidth",
+                "diff.statwidth",
+            ],
+        );
     let mut calculate = |(parent, branch): &(String, String)| -> Option<(usize, usize)> {
         let parent = repo.revparse_single(parent).ok()?.peel_to_commit().ok()?;
         let head = repo.revparse_single(branch).ok()?.peel_to_commit().ok()?;
@@ -938,7 +942,23 @@ fn get_line_diff_stats_many(
         .iter()
         .map(|pair| pair.as_ref().and_then(&mut calculate).unwrap_or_default())
         .collect();
-    // Bound the cache to this snapshot; never cache failures as zeroes.
+    // A filtered view cannot tell which unseen entries are obsolete. Keep a
+    // bounded reserve for other stacks; a full snapshot prunes stale keys.
+    if cacheable && let Some(limit) = filtered_limit {
+        if previous.len() <= limit
+            && current
+                .iter()
+                .all(|(key, entry)| previous.get(key) == Some(entry))
+        {
+            return results;
+        }
+        for (key, stats) in &previous {
+            if current.len() >= limit {
+                break;
+            }
+            current.entry(key.clone()).or_insert_with(|| stats.clone());
+        }
+    }
     if current != previous {
         let _ = crate::cache::store_hint(&path, &current);
     }

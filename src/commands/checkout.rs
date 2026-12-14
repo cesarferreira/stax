@@ -568,22 +568,8 @@ fn build_checkout_rows(stack: &Stack, repo: &GitRepo, current: &str) -> Result<V
     );
 
     // Batch all ahead/behind queries in parallel threads
-    let ahead_behind_pairs = ordered_branches
-        .iter()
-        .map(|name| {
-            let base = if name == &stack.trunk {
-                format!("{}/{}", config.remote_name(), name)
-            } else {
-                stack
-                    .branches
-                    .get(name)
-                    .and_then(|b| b.parent.clone())
-                    .unwrap_or_else(|| stack.trunk.clone())
-            };
-            (base, name.clone())
-        })
-        .collect::<Vec<_>>();
-    let ahead_behind = repo.commits_ahead_behind_many(&ahead_behind_pairs);
+    let ahead_behind =
+        super::status::stack_divergence(repo, stack, &ordered_branches, config.remote_name());
 
     let tree_target_width = (max_column + 1) * 2;
     let picker_row_width = terminal_width().saturating_sub(1);
@@ -710,7 +696,7 @@ fn build_checkout_rows(stack: &Stack, repo: &GitRepo, current: &str) -> Result<V
         trunk_info.push_str(&render_stderr(&stack.trunk, checkout_style(trunk_color)));
     }
 
-    // Trunk is the last entry in ahead_behind (appended after display_branches)
+    // The optional upstream comparison follows the displayed branches.
     let trunk_idx = display_branches.len();
     let (ahead, behind) = ahead_behind
         .get(trunk_idx)

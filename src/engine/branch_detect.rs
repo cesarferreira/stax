@@ -126,6 +126,7 @@ pub fn find_merged_branches_all(
     // integrated even though it is not an ancestor.
     let already_merged: HashSet<String> = merged.iter().map(|m| m.branch.clone()).collect();
     let mut trunk_patches = std::collections::HashMap::new();
+    let shared = repo.comparison_tree(trunk);
     let mut candidates = repo.list_branches()?;
     repo.prioritize_patch_tips(&mut candidates);
     for branch in candidates {
@@ -134,7 +135,7 @@ pub fn find_merged_branches_all(
         }
         // Conservative: only classify when patch equivalence is unambiguous.
         if repo
-            .is_merged_cached(&branch, &mut trunk_patches)
+            .is_merged_cached(&branch, &mut trunk_patches, shared.as_ref())
             .unwrap_or(false)
         {
             merged.push(MergedBranchInfo {

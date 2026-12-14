@@ -18540,6 +18540,40 @@ exit 1
     }
 
     #[tokio::test]
+    async fn sync_plan_batches_tracked_prs_and_only_retries_missing_aliases() {
+        ensure_crypto_provider();
+        let mock_server = MockServer::start().await;
+        let home = super::test_tempdir();
+        write_test_config(home.path(), &mock_server.uri());
+        let repo = setup_branch_with_remote(home.path(), "first-plan");
+        let first = repo.current_branch();
+        let create = run_stax_with_env(&repo, home.path(), &["bc", "second-plan"]);
+        assert!(create.status.success(), "{}", TestRepo::stderr(&create));
+        let second = repo.current_branch();
+        write_branch_pr_metadata(&repo, &first, "main", 530, Some(false));
+        write_branch_pr_metadata(&repo, &second, &first, 531, Some(false));
+        let before = branch_metadata_oid(&repo, &first);
+        Mock::given(method("POST")).and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data":{"repository":{"pr530":{"number":530,"state":"OPEN","isDraft":true,"title":"First","baseRefName":"main","headRefName":first,"headRepositoryOwner":{"login":"test"}},"pr531":null}}
+            }))).expect(1).mount(&mock_server).await;
+        Mock::given(method("GET"))
+            .and(path("/repos/test/repo/pulls/531"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(github_pull_fixture(531, &second, &first, "bbbb")),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let output = run_stax_with_env(&repo, home.path(), &["sync", "--dry-run"]);
+        assert!(output.status.success(), "{}", TestRepo::stderr(&output));
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(pull_request_gets(&requests, 530), 0);
+        assert_eq!(before, branch_metadata_oid(&repo, &first));
+    }
+
+    #[tokio::test]
     async fn test_sync_shows_and_targets_pr_metadata_refresh() {
         ensure_crypto_provider();
         let mock_server = MockServer::start().await;

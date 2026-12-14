@@ -1,10 +1,10 @@
 use crate::commands::sync::{
     BlockingWorktreeCleanup, GetScope, MergeType, MergedBranchInfo, PartialMergeReason,
-    StashPolicy, count_commits_between, diff_line_stats_between, find_merged_branches,
-    find_partially_merged_notes, find_upstream_gone_branches, imported_branches_for_cleanup,
+    StashPolicy, count_commits_between, diff_line_stats_between, fetch_tracked_prs,
+    find_merged_branches, find_upstream_gone_branches, imported_branches_for_cleanup,
     init_forge_client, is_ancestor, local_branch_exists, local_changes_already_on,
     plan_blocking_worktree_cleanup, print_cleanup_candidates, print_retained_closed_prs,
-    resolve_fallback_parent_skipping_doomed, resolve_ref_oid, retained_closed_prs,
+    resolve_fallback_parent_skipping_doomed, resolve_ref_oid, retained_closed_prs, tracked_prs,
 };
 use crate::config::Config;
 use crate::engine::branch_detect::has_unique_commits_since_any_base;
@@ -14,7 +14,7 @@ use crate::progress::LiveTimer;
 use crate::remote;
 use anyhow::Result;
 use colored::Colorize;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -230,55 +230,27 @@ pub(super) fn would_need_restack(
     predicted_trunk_oid: Option<&str>,
 ) -> Vec<String> {
     let scope_set: HashSet<&str> = scope.iter().map(|s| s.as_str()).collect();
-    let mut needs: HashSet<String> = HashSet::new();
-
-    // Seed with branches that already need restack
-    for branch in scope {
-        if stack
-            .branches
-            .get(branch.as_str())
-            .map(|b| b.needs_restack)
-            .unwrap_or(false)
-        {
-            needs.insert(branch.clone());
+    let mut needs = HashSet::new();
+    let mut queue = VecDeque::new();
+    for name in scope {
+        let Some(branch) = stack.branches.get(name) else {
+            continue;
+        };
+        let stale_root = branch.parent.as_deref() == Some(stack.trunk.as_str())
+            && predicted_trunk_oid
+                .is_some_and(|oid| branch.parent_revision.as_deref().unwrap_or("") != oid);
+        if (branch.needs_restack || stale_root) && needs.insert(name.as_str()) {
+            queue.push_back(name.as_str());
         }
     }
-
-    // Add branches that would need restack if trunk advances to predicted_trunk_oid
-    if let Some(new_trunk_oid) = predicted_trunk_oid {
-        for branch in scope {
-            let Some(br) = stack.branches.get(branch.as_str()) else {
-                continue;
-            };
-            if br.parent.as_deref() == Some(stack.trunk.as_str()) {
-                let stored_rev = br.parent_revision.as_deref().unwrap_or("");
-                if stored_rev != new_trunk_oid {
-                    needs.insert(branch.clone());
-                }
-            }
-        }
-    }
-
-    // Propagate: if a branch needs restack, its in-scope descendants also would
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for branch in scope {
-            if !needs.contains(branch.as_str()) {
-                continue;
-            }
-            let children: Vec<String> = stack
-                .branches
-                .get(branch.as_str())
-                .map(|br| br.children.clone())
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|c| scope_set.contains(c.as_str()))
-                .collect();
-            for child in children {
-                if needs.insert(child) {
-                    changed = true;
-                }
+    // Enqueue each in-scope branch once, even for reverse order or cycles.
+    while let Some(name) = queue.pop_front() {
+        let Some(branch) = stack.branches.get(name) else {
+            continue;
+        };
+        for child in &branch.children {
+            if scope_set.contains(child.as_str()) && needs.insert(child.as_str()) {
+                queue.push_back(child.as_str());
             }
         }
     }
@@ -291,21 +263,15 @@ pub(super) fn would_need_restack(
 }
 
 fn patch_stack_pr_states_in_memory(stack: &mut Stack, repo: &GitRepo, config: &Config) {
+    let tracked = tracked_prs(stack);
+    if tracked.is_empty() {
+        return;
+    }
     let Some((rt, client)) = init_forge_client(repo, config) else {
         return;
     };
-
-    let tracked: Vec<(String, u64)> = stack
-        .branches
-        .iter()
-        .filter(|(name, _)| *name != &stack.trunk)
-        .filter_map(|(name, info)| info.pr_number.map(|n| (name.clone(), n)))
-        .collect();
-
-    for (branch_name, pr_number) in tracked {
-        if let Ok(live_pr) = rt.block_on(client.get_pr(pr_number))
-            && let Some(br) = stack.branches.get_mut(&branch_name)
-        {
+    for (branch_name, live_pr) in rt.block_on(fetch_tracked_prs(&client, tracked)) {
+        if let Some(br) = stack.branches.get_mut(&branch_name) {
             br.pr_state = Some(live_pr.state.to_uppercase());
             br.pr_is_draft = Some(live_pr.is_draft);
         }
@@ -519,7 +485,7 @@ pub fn run(options: SyncPlanOptions) -> Result<()> {
             );
         }
     } else {
-        let merged = find_merged_branches(
+        let detection = find_merged_branches(
             &repo,
             &workdir,
             &stack,
@@ -527,20 +493,14 @@ pub fn run(options: SyncPlanOptions) -> Result<()> {
             &remote_branch_set,
             false,
         )?;
+        let merged = detection.merged;
+        let partially_merged_notes = detection.partially_merged;
         let merged_names: Vec<String> = merged.iter().map(|info| info.branch.clone()).collect();
         plan_data.closed_prs = retained_closed_prs(&stack, &merged_names);
         if !quiet {
             print_retained_closed_prs(&stack, &plan_data.closed_prs);
         }
         let exempt_imported = imported_branches_for_cleanup(&repo, &stack)?;
-        let partially_merged_notes = find_partially_merged_notes(
-            &repo,
-            &workdir,
-            &stack,
-            &remote_name,
-            &remote_branch_set,
-            &merged,
-        )?;
 
         // Collect partially_merged for JSON (always, outside !quiet gate).
         for note in &partially_merged_notes {
@@ -1345,6 +1305,18 @@ mod tests {
             result.contains(&"feat-a-1".to_string()),
             "descendant should propagate"
         );
+    }
+
+    #[test]
+    fn restack_propagation_preserves_reverse_scope_order_and_stops_at_cycles() {
+        let mut stack = make_test_stack();
+        stack.branches.get_mut("feat-a").unwrap().needs_restack = true;
+        let child = stack.branches.get_mut("feat-a-1").unwrap();
+        child.needs_restack = false;
+        child.children = vec!["feat-a".into(), "feat-b".into()];
+        let scope = vec!["feat-a-1".to_string(), "feat-a".to_string()];
+        assert_eq!(would_need_restack(&stack, &scope, None), scope);
+        assert!(would_need_restack(&stack, &scope[..1], None).is_empty());
     }
 
     #[test]

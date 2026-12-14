@@ -458,9 +458,9 @@ struct SyncContext {
 }
 
 #[derive(Debug, Clone)]
-struct PlannedMergedDetection {
-    merged: Vec<MergedBranchInfo>,
-    partially_merged: Vec<PartiallyMergedNote>,
+pub(super) struct PlannedMergedDetection {
+    pub(super) merged: Vec<MergedBranchInfo>,
+    pub(super) partially_merged: Vec<PartiallyMergedNote>,
 }
 
 impl SyncContext {
@@ -1286,7 +1286,7 @@ impl SyncContext {
         if self.delete_merged
             && let Some(remote_branches) = self.remote_branches_for_merged.as_ref()
         {
-            let merged = find_merged_branches(
+            let detection = find_merged_branches(
                 repo,
                 &self.workdir,
                 &self.stack,
@@ -1294,21 +1294,8 @@ impl SyncContext {
                 remote_branches,
                 false,
             )?;
-            let notes_started_at = Instant::now();
-            let partially_merged_notes = find_partially_merged_notes(
-                repo,
-                &self.workdir,
-                &self.stack,
-                &self.remote_name,
-                remote_branches,
-                &merged,
-            )?;
-            crate::git::command::trace_phase("merged:partial_notes", notes_started_at.elapsed());
-            self.planned_merged_detection = Some(PlannedMergedDetection {
-                merged: merged.clone(),
-                partially_merged: partially_merged_notes,
-            });
-            merged_branch_names = merged.into_iter().map(|m| m.branch).collect();
+            merged_branch_names = detection.merged.iter().map(|m| m.branch.clone()).collect();
+            self.planned_merged_detection = Some(detection);
         }
 
         let retained_closed = retained_closed_prs(&self.stack, &merged_branch_names);
@@ -1637,7 +1624,7 @@ impl SyncContext {
                         remote_branches,
                         true,
                     )?;
-                    let merged = merge_planned_merged_detection(planned.merged, fresh);
+                    let merged = merge_planned_merged_detection(planned.merged, fresh.merged);
                     let partially_merged_notes: Vec<PartiallyMergedNote> = planned
                         .partially_merged
                         .into_iter()
@@ -1645,7 +1632,7 @@ impl SyncContext {
                         .collect();
                     (merged, partially_merged_notes)
                 } else {
-                    let merged = find_merged_branches(
+                    let detection = find_merged_branches(
                         &repo,
                         &self.workdir,
                         &self.stack,
@@ -1653,20 +1640,7 @@ impl SyncContext {
                         remote_branches,
                         false,
                     )?;
-                    let notes_started_at = Instant::now();
-                    let partially_merged_notes = find_partially_merged_notes(
-                        &repo,
-                        &self.workdir,
-                        &self.stack,
-                        &self.remote_name,
-                        remote_branches,
-                        &merged,
-                    )?;
-                    crate::git::command::trace_phase(
-                        "merged:partial_notes",
-                        notes_started_at.elapsed(),
-                    );
-                    (merged, partially_merged_notes)
+                    (detection.merged, detection.partially_merged)
                 };
             let merged_branch_names: Vec<String> =
                 merged.iter().map(|info| info.branch.clone()).collect();
@@ -3598,6 +3572,40 @@ fn run_sync_phases(ctx: &mut SyncContext, repo: GitRepo) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn tracked_prs(stack: &Stack) -> Vec<(String, u64)> {
+    stack
+        .branches
+        .iter()
+        .filter(|(name, _)| *name != &stack.trunk)
+        .filter_map(|(name, info)| info.pr_number.map(|n| (name.clone(), n)))
+        .collect()
+}
+
+/// Shared read path for sync and dry-run. Only the caller decides whether
+/// results are applied to metadata or just the in-memory plan.
+pub(super) async fn fetch_tracked_prs(
+    client: &ForgeClient,
+    tracked: Vec<(String, u64)>,
+) -> Vec<(String, ForgePrInfo)> {
+    let batch = client
+        .batch_pr_heads(tracked.iter().map(|(_, n)| *n).collect())
+        .await;
+    stream::iter(tracked.into_iter().map(|(name, number)| {
+        let cached = batch.get(&number).map(|pr| pr.info.clone());
+        async move {
+            let pr = match cached {
+                Some(info) => info,
+                None => client.get_pr(number).await.ok()?,
+            };
+            Some((name, pr))
+        }
+    }))
+    .buffer_unordered(PR_METADATA_REFRESH_CONCURRENCY)
+    .filter_map(futures_util::future::ready)
+    .collect()
+    .await
+}
+
 /// Fetch live PR state from the forge for all tracked branches and update
 /// both branch metadata and CiCache. Called before merged-branch detection
 /// during sync so that operations like `gh pr ready`, `gh pr merge`, or
@@ -3618,18 +3626,7 @@ fn refresh_pr_draft_states(
             return Ok(None);
         }
     };
-    let tracked_pr_branches: Vec<(String, u64)> = stack
-        .branches
-        .iter()
-        .filter_map(|(branch_name, branch_info)| {
-            if branch_name == &stack.trunk {
-                return None;
-            }
-            branch_info
-                .pr_number
-                .map(|pr_number| (branch_name.clone(), pr_number))
-        })
-        .collect();
+    let tracked_pr_branches = tracked_prs(&stack);
     if tracked_pr_branches.is_empty() {
         return Ok(None);
     }
@@ -3666,37 +3663,7 @@ fn refresh_pr_draft_states(
         }
     };
 
-    let live_prs = rt.block_on(async {
-        let batch = client
-            .batch_pr_heads(tracked_pr_branches.iter().map(|(_, n)| *n).collect())
-            .await;
-        stream::iter(
-            tracked_pr_branches
-                .into_iter()
-                .map(|(branch_name, pr_number)| {
-                    let client = client.clone();
-                    let cached = batch.get(&pr_number).map(|pr| pr.info.clone());
-                    async move {
-                        (
-                            branch_name,
-                            match cached {
-                                Some(info) => Some(info),
-                                None => client.get_pr(pr_number).await.ok(),
-                            },
-                        )
-                    }
-                }),
-        )
-        .buffer_unordered(PR_METADATA_REFRESH_CONCURRENCY)
-        .collect::<Vec<_>>()
-        .await
-    });
-
-    for (branch_name, live_pr) in live_prs {
-        let Some(live_pr) = live_pr else {
-            continue;
-        };
-
+    for (branch_name, live_pr) in rt.block_on(fetch_tracked_prs(&client, tracked_pr_branches)) {
         apply_live_pr_state(
             repo,
             &stack,
@@ -4162,7 +4129,7 @@ pub(super) fn find_merged_branches(
     remote_name: &str,
     remote_branches: &HashSet<String>,
     skip_patch_id_provenance: bool,
-) -> Result<Vec<MergedBranchInfo>> {
+) -> Result<PlannedMergedDetection> {
     let mut merged = Vec::new();
     let remote_trunk_ref = format!("{}/{}", remote_name, stack.trunk);
     let detect_started_at = Instant::now();
@@ -4376,34 +4343,42 @@ pub(super) fn find_merged_branches(
             "merged:total(skip_patch_id)",
             detect_started_at.elapsed(),
         );
-        return Ok(merged);
+        return Ok(PlannedMergedDetection {
+            merged,
+            partially_merged: Vec::new(),
+        });
     }
 
     let trunk = stack.trunk.as_str();
+    let mut evidence = PatchEvidence::default();
     let mut need_patch_id: Vec<(String, String)> = Vec::new();
+    let shared = repo.comparison_tree(trunk);
 
-    for branch in stack.branches.keys() {
-        if branch == &stack.trunk || merged.iter().any(|m| &m.branch == branch) {
+    for (branch, info) in &stack.branches {
+        if branch == &stack.trunk
+            || merged.iter().any(|m| &m.branch == branch)
+            || remote_branches.contains(branch.as_str())
+        {
             continue;
         }
-        if should_spare_empty_never_submitted_branch(workdir, stack, branch)? {
+        let directly_ahead = shared.is_some()
+            && info
+                .parent_revision
+                .as_deref()
+                .is_some_and(|base| repo.direct_child_tip(base, branch).is_some());
+        if !directly_ahead && should_spare_empty_never_submitted_branch(workdir, stack, branch)? {
             continue;
         }
-        // Remote still exists -> not merged via squash-delete; skip expensive check.
-        if remote_branches.contains(branch.as_str()) {
-            continue;
-        }
-        match repo.is_branch_merged_cheap(branch) {
-            Ok(Some(())) => merged.push(MergedBranchInfo {
+        use crate::git::repo::MergeCheck;
+        match repo.patch_candidate(trunk, branch, shared.as_ref()) {
+            Ok(MergeCheck::Merged) => merged.push(MergedBranchInfo {
                 branch: branch.clone(),
                 merge_type: MergeType::Ancestor,
             }),
-            Ok(None) => {
-                if let Ok(mb) = repo.merge_base(trunk, branch) {
-                    need_patch_id.push((branch.clone(), mb));
-                }
+            Ok(MergeCheck::NeedsPatches(mb)) => {
+                need_patch_id.push((branch.clone(), mb.to_string()))
             }
-            Err(_) => {}
+            Ok(MergeCheck::Unrelated) | Err(_) => {}
         }
     }
 
@@ -4423,26 +4398,12 @@ pub(super) fn find_merged_branches(
         }
 
         for (merge_base, mut branches) in by_merge_base {
-            let trunk_range = format!("{}..{}", merge_base, trunk);
-            let trunk_count = match repo.rev_list_count(workdir, &trunk_range) {
-                Ok(c) => c,
-                Err(_) => {
-                    for branch in branches {
-                        if repo
-                            .is_branch_merged_equivalent_to_trunk(&branch)
-                            .unwrap_or(false)
-                        {
-                            merged.push(MergedBranchInfo {
-                                branch,
-                                merge_type: MergeType::Ancestor,
-                            });
-                        }
-                    }
-                    continue;
-                }
+            let Ok(trunk_tip) = repo.branch_commit(trunk) else {
+                continue;
             };
-
-            if trunk_count > GitRepo::PATCH_ID_TRUNK_COMMIT_CAP {
+            let range = format!("{merge_base}..{trunk_tip}");
+            let Ok(trunk_patch_ids) = evidence.trunk(repo, workdir, &range) else {
+                // Preserve the individual fallback, including empty-patch branches.
                 for branch in branches {
                     if repo
                         .is_branch_merged_equivalent_to_trunk(&branch)
@@ -4455,40 +4416,52 @@ pub(super) fn find_merged_branches(
                     }
                 }
                 continue;
-            }
-
-            let mut trunk_patch_ids = match repo.trunk_patches(workdir, &trunk_range) {
-                Ok(ids) => ids,
-                Err(_) => {
-                    for branch in branches {
-                        if repo
-                            .is_branch_merged_equivalent_to_trunk(&branch)
-                            .unwrap_or(false)
-                        {
-                            merged.push(MergedBranchInfo {
-                                branch,
-                                merge_type: MergeType::Ancestor,
-                            });
-                        }
-                    }
-                    continue;
-                }
             };
-
+            let unmatched = if shared.is_some() && branches.len() > 1 {
+                repo.unmatched_siblings(workdir, &merge_base, &branches, &trunk_patch_ids.patches)
+            } else {
+                HashSet::new()
+            };
             repo.prioritize_patch_tips(&mut branches);
             for branch in branches {
-                let Ok(Some(pairs)) =
-                    repo.branch_patch_pairs(workdir, &merge_base, &branch, Some(&trunk_patch_ids))
-                else {
+                let Ok(tip) = repo.branch_commit(&branch) else {
                     continue;
                 };
+                if unmatched.contains(&tip) {
+                    trunk_patch_ids.overlap.insert(tip, false);
+                    continue;
+                }
+                let Ok(Some(pairs)) = repo.branch_patch_pairs(
+                    workdir,
+                    &merge_base,
+                    &tip,
+                    Some(&trunk_patch_ids.patches),
+                ) else {
+                    continue;
+                };
+                let overlap = pairs
+                    .iter()
+                    .any(|(id, _)| trunk_patch_ids.patches.contains(id));
+                // Every ancestor in this exact range is disjoint as well. A
+                // positive, however, only proves overlap for the scanned tip.
+                if !overlap {
+                    for (_, commit) in &pairs {
+                        trunk_patch_ids.overlap.insert(commit.clone(), false);
+                    }
+                }
+                trunk_patch_ids.overlap.insert(tip, overlap);
                 if trunk_patch_ids
+                    .patches
                     .covers_pairs(repo, workdir, pairs)
                     .unwrap_or(false)
                 {
                     merged.push(MergedBranchInfo {
                         branch,
-                        merge_type: MergeType::SquashMerge,
+                        merge_type: if trunk_patch_ids.over_cap {
+                            MergeType::Ancestor
+                        } else {
+                            MergeType::SquashMerge
+                        },
                     });
                 }
             }
@@ -4499,52 +4472,97 @@ pub(super) fn find_merged_branches(
     // The passes above iterate `HashMap`s; sort so prompts and output are stable.
     merged.sort_by(|a, b| a.branch.cmp(&b.branch));
     crate::git::command::trace_phase("merged:total", detect_started_at.elapsed());
-    Ok(merged)
+    let started = Instant::now();
+    let partially_merged = find_partially_merged_notes(
+        repo,
+        workdir,
+        stack,
+        remote_name,
+        remote_branches,
+        &merged,
+        &mut evidence,
+    )?;
+    crate::git::command::trace_phase("merged:partial_notes", started.elapsed());
+    Ok(PlannedMergedDetection {
+        merged,
+        partially_merged,
+    })
+}
+
+// Scoped to a single detection pass. Only exact, immutable endpoints can share
+// evidence. A partial match is informational and never authorizes deletion.
+#[derive(Default)]
+struct PatchEvidence {
+    ranges: HashMap<String, RangeEvidence>,
+}
+struct RangeEvidence {
+    over_cap: bool,
+    patches: crate::git::repo::TrunkPatches,
+    overlap: HashMap<String, bool>,
+}
+impl PatchEvidence {
+    fn trunk(&mut self, repo: &GitRepo, cwd: &Path, range: &str) -> Result<&mut RangeEvidence> {
+        let group = match self.ranges.entry(range.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let count = repo.rev_list_count(cwd, range)?;
+                // Beyond the cap the old per-branch fallback accepts only
+                // empty patch sets. Preserve that rule without recounting trunk.
+                let over_cap = count > GitRepo::PATCH_ID_TRUNK_COMMIT_CAP;
+                let patches = if count == 0 || over_cap {
+                    Default::default()
+                } else {
+                    repo.trunk_patches(cwd, range)?
+                };
+                entry.insert(RangeEvidence {
+                    over_cap,
+                    patches,
+                    overlap: HashMap::new(),
+                })
+            }
+        };
+        Ok(group)
+    }
 }
 
 /// Surface tracked branches that sync deliberately spares from deletion
 /// despite a merged/closed PR (or already-integrated history) because they
 /// carry local commits not present on trunk or any remote — turning what
 /// would otherwise be a silent skip into an explicit "not deleting" note.
-pub(super) fn find_partially_merged_notes(
+fn find_partially_merged_notes(
     repo: &GitRepo,
     workdir: &Path,
     stack: &Stack,
     remote_name: &str,
     remote_branches: &HashSet<String>,
     merged: &[MergedBranchInfo],
+    evidence: &mut PatchEvidence,
 ) -> Result<Vec<PartiallyMergedNote>> {
     let mut notes = Vec::new();
     let trunk = stack.trunk.clone();
+    let remote_trunk = format!("{remote_name}/{trunk}");
+    let has_remote_trunk = std::cell::LazyCell::new(|| git_ref_exists(workdir, &remote_trunk));
+    let merged_names: HashSet<_> = merged.iter().map(|m| m.branch.as_str()).collect();
 
-    for branch in stack.branches.keys() {
-        let branch = branch.clone();
-        if branch == trunk {
+    for (branch, info) in &stack.branches {
+        if branch == &trunk || merged_names.contains(branch.as_str()) {
             continue;
         }
-        if merged.iter().any(|m| m.branch == branch) {
+        let remote_branch = format!("{remote_name}/{branch}");
+        let tracking_tip = repo
+            .inner()
+            .revparse_single(&remote_branch)
+            .ok()
+            .and_then(|obj| obj.peel_to_commit().ok());
+        // Fully published branches have no extra commits to report. Avoid
+        // opening a patch scan just to discover that fact.
+        if let Some(remote) = &tracking_tip
+            && repo
+                .branch_commit(branch)
+                .is_ok_and(|tip| tip == remote.id().to_string())
+        {
             continue;
         }
-        let Some(info) = stack.branches.get(&branch) else {
-            continue;
-        };
-
-        let mut bases: Vec<String> = vec![trunk.clone()];
-        let remote_trunk_ref = format!("{}/{}", remote_name, trunk);
-        if git_ref_exists(workdir, &remote_trunk_ref) {
-            bases.push(remote_trunk_ref);
-        }
-        let remote_branch_ref = format!("{}/{}", remote_name, branch);
-        if remote_branches.contains(&branch) || git_ref_exists(workdir, &remote_branch_ref) {
-            bases.push(remote_branch_ref);
-        }
-        let base_refs: Vec<&str> = bases.iter().map(String::as_str).collect();
-
-        let extra = count_extra_commits(workdir, &branch, &base_refs)?;
-        if extra == 0 {
-            continue;
-        }
-
         let reason = if matches!(
             info.pr_state.as_deref(),
             Some(state) if state.eq_ignore_ascii_case("merged")
@@ -4556,32 +4574,49 @@ pub(super) fn find_partially_merged_notes(
         ) {
             PartialMergeReason::PrClosed
         } else {
-            let Ok(merge_base) = repo.merge_base(&trunk, &branch) else {
+            let Ok(merge_base) = repo.merge_base(&trunk, branch) else {
                 continue;
             };
-            let trunk_range = format!("{}..{}", merge_base, trunk);
-            let trunk_count = match repo.rev_list_count(workdir, &trunk_range) {
-                Ok(c) => c,
-                Err(_) => continue,
+            let (Ok(trunk_tip), Ok(tip)) = (repo.branch_commit(&trunk), repo.branch_commit(branch))
+            else {
+                continue;
             };
-            if trunk_count == 0 || trunk_count > GitRepo::PATCH_ID_TRUNK_COMMIT_CAP {
+            let range = format!("{merge_base}..{trunk_tip}");
+            let Ok(group) = evidence.trunk(repo, workdir, &range) else {
+                continue;
+            };
+            if group.patches.is_empty() {
                 continue;
             }
-            let trunk_patch_ids = match repo.patch_ids_for_range(workdir, &trunk_range) {
-                Ok(ids) => ids,
-                Err(_) => continue,
+            let overlap = match group.overlap.get(&tip) {
+                Some(value) => *value,
+                None => {
+                    let Ok(ids) =
+                        repo.patch_ids_for_range(workdir, &format!("{merge_base}..{tip}"))
+                    else {
+                        continue;
+                    };
+                    ids.iter().any(|id| group.patches.contains(id))
+                }
             };
-            let branch_range = format!("{}..{}", merge_base, branch);
-            let branch_patch_ids = match repo.patch_ids_for_range(workdir, &branch_range) {
-                Ok(ids) => ids,
-                Err(_) => continue,
-            };
-            if branch_patch_ids.is_disjoint(&trunk_patch_ids) {
+            if !overlap {
                 continue;
             }
             PartialMergeReason::HistoryMerged
         };
 
+        // Resolve remote bases and count unique work only for actual note candidates.
+        let mut bases = vec![trunk.as_str()];
+        if *has_remote_trunk {
+            bases.push(&remote_trunk);
+        }
+        if remote_branches.contains(branch) || tracking_tip.is_some() {
+            bases.push(&remote_branch);
+        }
+        let extra = count_extra_commits(workdir, branch, &bases)?;
+        if extra == 0 {
+            continue;
+        }
         notes.push(PartiallyMergedNote {
             branch: branch.clone(),
             pr_number: info.pr_number,
