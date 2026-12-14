@@ -26,6 +26,20 @@ fn set_pr_state(repo: &TestRepo, branch: &str, parent: &str, number: u64, state:
 }
 
 #[test]
+fn down_normalizes_an_untracked_parent_to_trunk() {
+    let repo = TestRepo::new();
+    let branches = repo.create_stack(&["untracked-parent", "orphan"]);
+    repo.git(&[
+        "update-ref",
+        "-d",
+        &format!("refs/branch-metadata/{}", branches[0]),
+    ])
+    .assert_success();
+    repo.run_stax(&["down"]).assert_success();
+    assert_eq!(repo.current_branch(), "main");
+}
+
+#[test]
 fn test_next_advances_to_the_next_stack_branch() {
     let repo = TestRepo::new();
     let branches = repo.create_stack(&["next-one", "next-two"]);

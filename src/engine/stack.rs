@@ -28,41 +28,122 @@ pub struct Stack {
 impl Stack {
     /// Load the stack from git metadata
     pub fn load(repo: &GitRepo) -> Result<Self> {
+        Self::load_inner(repo, true, None, None)
+    }
+
+    pub(crate) fn topology(repo: &GitRepo) -> Result<Self> {
+        Self::load_inner(repo, false, None, None)
+    }
+
+    pub(crate) fn load_with_facts(repo: &GitRepo) -> Result<(Self, TrackedFacts)> {
+        let mut facts = TrackedFacts::default();
+        let stack = Self::load_inner(repo, true, Some(&mut facts), None)?;
+        Ok((stack, facts))
+    }
+
+    pub(crate) fn refresh(
+        repo: &GitRepo,
+        cache: &mut HashMap<git2::Oid, BranchMetadata>,
+    ) -> Result<Self> {
+        Self::load_inner(repo, true, None, Some(cache))
+    }
+
+    fn load_inner(
+        repo: &GitRepo,
+        check_restack: bool,
+        mut facts: Option<&mut TrackedFacts>,
+        mut cache: Option<&mut HashMap<git2::Oid, BranchMetadata>>,
+    ) -> Result<Self> {
         let trunk = repo.trunk_branch()?;
-        let tracked_branches = refs::list_metadata_branches(repo.inner())?;
-
+        let git = repo.inner();
         let mut branches: HashMap<String, StackBranch> = HashMap::new();
-
-        // First pass: load all metadata
-        for branch_name in &tracked_branches {
-            // Metadata can outlive branches (e.g. interrupted delete). Reads stay
-            // side-effect free; `stax fix` owns explicit metadata cleanup.
-            if repo
-                .inner()
-                .find_branch(branch_name, git2::BranchType::Local)
-                .is_err()
-            {
+        let mut tips = HashMap::new();
+        let mut live = HashSet::new();
+        // The ref iterator already has the blob OID. Don't reopen each metadata ref.
+        for reference in git.references_glob(&format!("{}*", refs::METADATA_REF_PREFIX))? {
+            let reference = reference?;
+            let Ok(name) = reference.name() else { continue };
+            let Some(branch_name) = name
+                .strip_prefix(refs::METADATA_REF_PREFIX)
+                .map(str::to_owned)
+            else {
                 continue;
+            };
+            let Ok(branch) = git.find_branch(&branch_name, git2::BranchType::Local) else {
+                continue;
+            };
+            let oid = reference
+                .target()
+                .ok_or_else(|| anyhow::anyhow!("Reference has no target"))?;
+            let raw = if let Some(meta) = cache.as_ref().and_then(|c| c.get(&oid)) {
+                meta.clone()
+            } else {
+                let meta: BranchMetadata = serde_json::from_slice(git.find_blob(oid)?.content())?;
+                if let Some(cache) = cache.as_mut() {
+                    cache.insert(oid, meta.clone());
+                }
+                meta
+            };
+            if cache.is_some() {
+                live.insert(oid);
             }
-
-            if let Some(meta) = BranchMetadata::read(repo.inner(), branch_name)? {
-                let needs_restack = meta
-                    .needs_restack(repo.inner(), branch_name)
-                    .unwrap_or(false);
-                branches.insert(
-                    branch_name.clone(),
-                    StackBranch {
-                        name: branch_name.clone(),
-                        parent: Some(meta.parent_branch_name.clone()),
-                        parent_revision: Some(meta.parent_branch_revision.clone()),
-                        children: Vec::new(),
-                        needs_restack,
-                        pr_number: meta.pr_info.as_ref().map(|p| p.number),
-                        pr_state: meta.pr_info.as_ref().map(|p| p.state.clone()),
-                        pr_is_draft: meta.pr_info.as_ref().and_then(|p| p.is_draft),
-                    },
-                );
+            let meta = BranchMetadata::normalize(raw, git)?;
+            let tip = check_restack
+                .then(|| branch.get().peel_to_commit().ok())
+                .flatten();
+            if let Some(tip) = &tip {
+                tips.insert(branch_name.clone(), Some(tip.id()));
             }
+            let parent = if check_restack {
+                *tips
+                    .entry(meta.parent_branch_name.clone())
+                    .or_insert_with(|| {
+                        git.find_branch(&meta.parent_branch_name, git2::BranchType::Local)
+                            .ok()
+                            .and_then(|b| b.get().peel_to_commit().ok())
+                            .map(|c| c.id())
+                    })
+            } else {
+                None
+            };
+            let needs_restack =
+                parent.is_some_and(|base| meta.needs_restack_at(git, tip.as_ref(), base));
+            if let Some(facts) = facts.as_mut()
+                && branch_name != trunk
+            {
+                if meta.frozen {
+                    facts.frozen.insert(branch_name.clone());
+                }
+                if meta.source_remote.is_some() {
+                    facts.imported.insert(branch_name.clone());
+                }
+                let name = meta.parent_branch_name.trim();
+                if !name.is_empty()
+                    && name != trunk
+                    && (name != meta.parent_branch_name || parent.is_none())
+                    && repo.branch_commit(name).is_err()
+                {
+                    facts
+                        .missing_parent
+                        .insert(branch_name.clone(), name.to_string());
+                }
+            }
+            branches.insert(
+                branch_name.clone(),
+                StackBranch {
+                    name: branch_name.clone(),
+                    parent: Some(meta.parent_branch_name.clone()),
+                    parent_revision: Some(meta.parent_branch_revision.clone()),
+                    children: Vec::new(),
+                    needs_restack,
+                    pr_number: meta.pr_info.as_ref().map(|p| p.number),
+                    pr_state: meta.pr_info.as_ref().map(|p| p.state.clone()),
+                    pr_is_draft: meta.pr_info.as_ref().and_then(|p| p.is_draft),
+                },
+            );
+        }
+        if let Some(cache) = cache {
+            cache.retain(|id, _| live.contains(id));
         }
 
         // Second pass: populate children and find orphans
@@ -251,38 +332,6 @@ pub struct TrackedFacts {
     pub frozen: HashSet<String>,
     pub missing_parent: HashMap<String, String>,
     pub imported: HashSet<String>,
-}
-
-/// Collect frozen/imported/missing-parent facts for every tracked branch in one pass.
-///
-/// The `missing_parent` rule is lifted verbatim from
-/// `status.rs::collect_missing_parent_branches`: a branch has a missing parent
-/// when its recorded parent name is non-empty, is not trunk, and no longer
-/// resolves to a local branch commit.
-pub fn collect_tracked_facts(repo: &GitRepo, stack: &Stack) -> TrackedFacts {
-    let mut facts = TrackedFacts::default();
-
-    for name in stack.branches.keys().filter(|name| *name != &stack.trunk) {
-        let Ok(Some(meta)) = BranchMetadata::read(repo.inner(), name) else {
-            continue;
-        };
-
-        if meta.frozen {
-            facts.frozen.insert(name.clone());
-        }
-        if meta.source_remote.is_some() {
-            facts.imported.insert(name.clone());
-        }
-
-        let parent = meta.parent_branch_name.trim();
-        if !parent.is_empty() && parent != stack.trunk && repo.branch_commit(parent).is_err() {
-            facts
-                .missing_parent
-                .insert(name.clone(), parent.to_string());
-        }
-    }
-
-    facts
 }
 
 #[cfg(test)]

@@ -458,7 +458,7 @@ pub fn run(
     yes: bool,
 ) -> Result<()> {
     let repo = GitRepo::open()?;
-    let mut config = Config::load()?;
+    let mut config = Config::load_for_repo(repo.workdir()?)?;
     let current = repo.current_branch()?;
     let placement = resolve_create_placement(&repo, &current, from, insert, below)?;
     let parent_branch = placement.parent_branch;

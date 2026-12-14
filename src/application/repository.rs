@@ -105,6 +105,14 @@ impl RepositorySession {
                 self.repository_root.display()
             )
         })?;
+        self.snapshot_from_stack(&repo, &snapshot)
+    }
+
+    pub(crate) fn snapshot_from_stack(
+        &self,
+        repo: &GitRepo,
+        snapshot: &StackSnapshot,
+    ) -> Result<RepositorySnapshot> {
         let ci_cache = CiCache::load(&self.common_git_dir);
         let branch_revisions = snapshot
             .stack
@@ -125,8 +133,8 @@ impl RepositorySession {
 
         Ok(RepositorySnapshot {
             repository_root: self.repository_root.clone(),
-            current_branch: snapshot.current_branch,
-            trunk: snapshot.stack.trunk,
+            current_branch: snapshot.current_branch.clone(),
+            trunk: snapshot.stack.trunk.clone(),
             branches,
         })
     }
@@ -137,6 +145,11 @@ impl RepositorySession {
     /// values, matching the existing TUI behavior. Reopening the repository is
     /// still an error because no trustworthy details can be produced.
     pub fn branch_details(&self, branch: &BranchSummary) -> Result<BranchDetails> {
+        Ok(self.branch_detail_reader()?(branch))
+    }
+
+    /// Share one repository handle and config within a background refresh.
+    pub(crate) fn branch_detail_reader(&self) -> Result<impl Fn(&BranchSummary) -> BranchDetails> {
         let repo = self.open_repo()?;
         let config = Config::load_for_repo(self.repository_root()).map_err(|_| {
             anyhow!(
@@ -145,32 +158,31 @@ impl RepositorySession {
                 self.repository_root().display()
             )
         })?;
-        let remote_name = config.remote_name();
-        let (ahead, behind) = branch
-            .parent
-            .as_deref()
-            .and_then(|parent| repo.commits_ahead_behind(parent, &branch.name).ok())
-            .unwrap_or((0, 0));
-        let has_remote = repo.has_remote_named(remote_name, &branch.name);
-        let (unpushed, unpulled) = repo
-            .commits_vs_remote_named(remote_name, &branch.name)
-            .unwrap_or((0, 0));
-        let commits = branch
-            .parent
-            .as_deref()
-            .and_then(|parent| repo.commits_between(parent, &branch.name).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .take(10)
-            .collect();
+        Ok(move |branch: &BranchSummary| {
+            let remote_name = config.remote_name();
+            let (ahead, behind) = branch
+                .parent
+                .as_deref()
+                .and_then(|parent| repo.commits_ahead_behind(parent, &branch.name).ok())
+                .unwrap_or((0, 0));
+            let has_remote = repo.has_remote_named(remote_name, &branch.name);
+            let (unpushed, unpulled) = repo
+                .commits_vs_remote_named(remote_name, &branch.name)
+                .unwrap_or((0, 0));
+            let commits = branch
+                .parent
+                .as_deref()
+                .and_then(|parent| repo.commit_summaries(parent, &branch.name, 10).ok())
+                .unwrap_or_default();
 
-        Ok(BranchDetails {
-            ahead,
-            behind,
-            has_remote,
-            unpushed,
-            unpulled,
-            commits,
+            BranchDetails {
+                ahead,
+                behind,
+                has_remote,
+                unpushed,
+                unpulled,
+                commits,
+            }
         })
     }
 

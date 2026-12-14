@@ -343,12 +343,23 @@ pub(crate) async fn fetch_ci_statuses_async(
         })
         .collect();
 
+    let batch = match client {
+        ForgeClient::GitHub(gh) => {
+            gh.batch_merge_statuses(prepared.iter().filter_map(|(_, _, n)| *n).collect())
+                .await
+        }
+        _ => Default::default(),
+    };
+    let batch = &batch;
     let statuses = stream::iter(
         prepared
             .iter()
             .map(|(branch, local_sha, pr_number)| async move {
                 let pr_merge_status = match (client, pr_number) {
-                    (ForgeClient::GitHub(_), Some(n)) => client.get_pr_merge_status(*n).await.ok(),
+                    (ForgeClient::GitHub(_), Some(n)) => match batch.get(n) {
+                        Some(pr) => Some(pr.clone()),
+                        None => client.get_pr_merge_status(*n).await.ok(),
+                    },
                     _ => None,
                 };
                 let (pr_live, fallback_head_sha) = match (pr_number, pr_merge_status.is_some()) {

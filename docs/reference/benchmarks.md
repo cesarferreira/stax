@@ -2,8 +2,8 @@
 
 Absolute times vary by repo and machine. These `hyperfine` samples were captured in this repo.
 
-For repeatable scaling measurements, build deterministic 10/50/100-branch
-fixtures and benchmark a cold `status --json` with:
+For repeatable scaling measurements, build 10/100/500-branch fixtures and
+benchmark `status --json` with cold caches, warm caches, and one changed tip:
 
 ```bash
 make benchmark-status
@@ -11,7 +11,10 @@ make benchmark-status
 
 Results are written as Hyperfine JSON under `target/benchmarks/`. Override the
 defaults with `STAX_BENCH_STACK_SIZES="10 25"`, `STAX_BENCH_RUNS=20`, or
-`STAX_BENCH_BIN=/path/to/stax`. Use global `--trace` on any normal command to
+`STAX_BENCH_BIN=/path/to/stax`. Set `STAX_BENCH_LAYOUT=fanout` for sibling
+branches instead of a chain, and `STAX_BENCH_TRUNK_DEPTH=1000` for deeper
+history. Result names include layout, depth, size, and cache condition.
+Use global `--trace` on any normal command to
 print each instrumented Git subprocess plus total Git and wall time:
 
 ```bash

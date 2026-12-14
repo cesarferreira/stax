@@ -148,7 +148,7 @@ fn collect_standup_data(all: bool, hours: i64, ci: bool) -> Result<StandupData> 
     let repo = GitRepo::open()?;
     let current = repo.current_branch()?;
     let stack = Stack::load(&repo)?;
-    let config = Config::load()?;
+    let config = Config::load_for_repo(repo.workdir()?)?;
     let remote_info = RemoteInfo::from_repo(&repo, &config).ok();
 
     let branches_to_show: Vec<String> = if all {

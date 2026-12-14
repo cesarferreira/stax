@@ -169,7 +169,24 @@ struct PullRequestMergeStatusData {
     head_ref_oid: String,
     #[serde(rename = "statusCheckRollup")]
     status_check_rollup: Option<StatusCheckRollupData>,
+    commits: Option<HeadCommits>,
     reviews: ReviewConnection,
+}
+
+#[derive(Debug, Deserialize)]
+struct HeadCommits {
+    nodes: Vec<HeadNode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HeadNode {
+    commit: HeadCommit,
+}
+
+#[derive(Debug, Deserialize)]
+struct HeadCommit {
+    #[serde(rename = "statusCheckRollup")]
+    rollup: Option<StatusCheckRollupData>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -908,51 +925,11 @@ impl GitHubClient {
     pub async fn get_pr_merge_status(&self, pr_number: u64) -> Result<PrMergeStatus> {
         self.record_api_call("graphql.pr_merge_status");
         let query = format!(
-            r#"
-            query {{
-                repository(owner: "{}", name: "{}") {{
-                    pullRequest(number: {}) {{
-                        number
-                        title
-                        state
-                        updatedAt
-                        isDraft
-                        mergeable
-                        reviewDecision
-                        headRefOid
-                        statusCheckRollup {{
-                            state
-                            contexts(first: 100) {{
-                                nodes {{
-                                    __typename
-                                    ... on CheckRun {{
-                                        name
-                                        status
-                                        conclusion
-                                        startedAt
-                                        completedAt
-                                    }}
-                                    ... on StatusContext {{
-                                        context
-                                        state
-                                        createdAt
-                                    }}
-                                }}
-                            }}
-                        }}
-                        reviews(last: 100) {{
-                            nodes {{
-                                state
-                                author {{
-                                    login
-                                }}
-                            }}
-                        }}
-                    }}
-                }}
-            }}
-            "#,
-            self.owner, self.repo, pr_number
+            r#"query {{ repository(owner: "{}", name: "{}") {{ pullRequest(number: {}) {{ {} }} }} }}"#,
+            self.owner,
+            self.repo,
+            pr_number,
+            Self::MERGE_FIELDS
         );
 
         let data: PrMergeStatusData = self
@@ -967,6 +944,139 @@ impl GitHubClient {
             .pull_request
             .context("GraphQL response did not include pull request merge status data")?;
 
+        Ok(Self::merge_status(pr))
+    }
+
+    const MERGE_FIELDS: &'static str = r#"
+    number
+    title
+    state
+    updatedAt
+    isDraft
+    mergeable
+    reviewDecision
+    headRefOid
+    commits(last: 1) { nodes { commit { statusCheckRollup {
+        state
+        contexts(first: 100) {
+            nodes {
+                __typename
+                ... on CheckRun {
+                    name
+                    status
+                    conclusion
+                    startedAt
+                    completedAt
+                }
+                ... on StatusContext {
+                    context
+                    state
+                    createdAt
+                }
+            }
+        }
+    } } } }
+    reviews(last: 100) {
+        nodes {
+            state
+            author {
+                login
+            }
+        }
+    }
+    "#;
+
+    // Query only known PRs. Missing aliases, permissions and unsupported
+    // servers fall through to the existing individual request paths.
+    async fn batch_pull_requests<T: DeserializeOwned>(
+        &self,
+        mut numbers: Vec<u64>,
+        fields: &str,
+    ) -> HashMap<u64, T> {
+        numbers.sort_unstable();
+        numbers.dedup();
+        let mut found = HashMap::new();
+        for group in numbers.chunks(20).filter(|g| g.len() > 1) {
+            let selections = group
+                .iter()
+                .map(|n| format!("pr{n}: pullRequest(number: {n}) {{ {fields} }}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let query = format!(
+                "query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {selections} }} }}"
+            );
+            self.record_api_call("graphql.pr_batch");
+            let Ok(mut data) = self.graphql_data::<serde_json::Value>(serde_json::json!({"query":query,"variables":{"owner":self.owner,"name":self.repo}})).await else { break };
+            let Some(repo) = data.get_mut("repository").and_then(|v| v.as_object_mut()) else {
+                break;
+            };
+            for &n in group {
+                if let Some(value) = repo.remove(&format!("pr{n}"))
+                    && value["number"].as_u64() == Some(n)
+                    && let Ok(pr) = serde_json::from_value(value)
+                {
+                    found.insert(n, pr);
+                }
+            }
+        }
+        found
+    }
+
+    pub(crate) async fn batch_merge_statuses(
+        &self,
+        numbers: Vec<u64>,
+    ) -> HashMap<u64, PrMergeStatus> {
+        self.batch_pull_requests(numbers, Self::MERGE_FIELDS)
+            .await
+            .into_iter()
+            .map(|(n, pr)| (n, Self::merge_status(pr)))
+            .collect()
+    }
+
+    pub(crate) async fn batch_pr_heads(&self, numbers: Vec<u64>) -> HashMap<u64, PrInfoWithHead> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct HeadInfo {
+            state: String,
+            is_draft: bool,
+            base_ref_name: String,
+            head_ref_name: String,
+            title: String,
+            head_repository_owner: Owner,
+        }
+        #[derive(Deserialize)]
+        struct Owner {
+            login: String,
+        }
+        self.batch_pull_requests::<HeadInfo>(
+            numbers,
+            "number state isDraft baseRefName headRefName title headRepositoryOwner { login }",
+        )
+        .await
+        .into_iter()
+        .map(|(number, pr)| {
+            (
+                number,
+                PrInfoWithHead {
+                    info: PrInfo {
+                        number,
+                        state: pr.state,
+                        is_draft: pr.is_draft,
+                        base: pr.base_ref_name,
+                    },
+                    head_label: Some(format!(
+                        "{}:{}",
+                        pr.head_repository_owner.login, pr.head_ref_name
+                    )),
+                    head: pr.head_ref_name,
+                    title: pr.title,
+                },
+            )
+        })
+        .collect()
+    }
+
+    fn merge_status(pr: PullRequestMergeStatusData) -> PrMergeStatus {
         let approvals = count_effective_approvals(&pr.reviews.nodes);
         // The reviews list retains historical events, so scanning it would let
         // a superseded CHANGES_REQUESTED review keep blocking the PR. Rely on
@@ -975,12 +1085,15 @@ impl GitHubClient {
         let mergeable = graphql_mergeable_bool(&pr.mergeable);
         let mergeable_state = graphql_mergeable_state(&pr.mergeable);
         let ci_status = pr
-            .status_check_rollup
+            .commits
             .as_ref()
+            .and_then(|c| c.nodes.first())
+            .and_then(|node| node.commit.rollup.as_ref())
+            .or(pr.status_check_rollup.as_ref())
             .map(rollup_ci_status)
             .unwrap_or(CiStatus::NoCi);
 
-        Ok(PrMergeStatus {
+        PrMergeStatus {
             number: pr.number,
             title: pr.title,
             state: pr.state.to_ascii_lowercase(),
@@ -993,7 +1106,7 @@ impl GitHubClient {
             approvals,
             changes_requested,
             head_sha: pr.head_ref_oid,
-        })
+        }
     }
 
     /// Return the overall review decision for a PR (`"APPROVED"`, `"CHANGES_REQUESTED"`,
@@ -2508,6 +2621,53 @@ mod tests {
         let client = create_test_client(&mock_server).await;
         let body = client.get_pr_body(11).await.unwrap();
         assert_eq!(body, "## Summary\n\nhello");
+    }
+
+    #[tokio::test]
+    async fn batch_pr_heads_checks_aliases_and_leaves_misses_for_fallback() {
+        let server = MockServer::start().await;
+        let pr = serde_json::json!({"number":1,"state":"OPEN","isDraft":true,"title":"One","headRefName":"topic","baseRefName":"main","headRepositoryOwner":{"login":"fork"}});
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_string_contains("pr1: pullRequest(number: 1)"))
+            .and(body_string_contains("pr2: pullRequest(number: 2)"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"data":{"repository":{"pr1":pr,"pr2":pr,"pr3":null}}}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = create_test_client(&server).await;
+        let result = client.batch_pr_heads(vec![1, 2, 3, 1]).await;
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[&1].head_label.as_deref(), Some("fork:topic"));
+        assert!(result[&1].info.is_draft);
+        assert!(client.batch_pr_heads(vec![1, 1]).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn batch_statuses_read_the_head_commit_rollup() {
+        let server = MockServer::start().await;
+        let mut pr =
+            merge_status_body(serde_json::json!([]))["data"]["repository"]["pullRequest"].take();
+        let rollup = pr["statusCheckRollup"].take();
+        pr["commits"] = serde_json::json!({"nodes":[{"commit":{"statusCheckRollup":rollup}}]});
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .and(body_string_contains("commits(last: 1)"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"data":{"repository":{"pr20":pr}}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let statuses = create_test_client(&server)
+            .await
+            .batch_merge_statuses(vec![20, 21])
+            .await;
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[&20].ci_status, CiStatus::Success);
     }
 
     #[tokio::test]

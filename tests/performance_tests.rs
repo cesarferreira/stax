@@ -23,6 +23,37 @@ fn trace_reports_git_subprocess_count_and_total_time() {
 }
 
 #[test]
+fn status_line_cache_tracks_tip_and_attribute_changes_and_recovers_from_corruption() {
+    let repo = TestRepo::new();
+    let branch = repo.create_stack(&["line-cache"]).remove(0);
+    let added = || {
+        let output = repo.run_stax(&["status", "--json"]);
+        output.assert_success();
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        value["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["name"] == branch)
+            .unwrap()["lines_added"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(added(), 1);
+    let cache = repo.path().join(".git/stax/line-stats-v1.json");
+    let initial = std::fs::read(&cache).unwrap();
+    assert_eq!(added(), 1);
+    assert_eq!(initial, std::fs::read(&cache).unwrap());
+    repo.create_file("line-cache.txt", "first\nsecond\n");
+    repo.commit("change line count");
+    assert_eq!(added(), 2);
+    std::fs::write(&cache, "invalid").unwrap();
+    assert_eq!(added(), 2);
+    repo.create_file(".gitattributes", "line-cache.txt -diff\n");
+    assert_eq!(added(), 0);
+}
+
+#[test]
 fn sweep_scans_shared_trunk_once_without_sharing_branch_results() {
     let repo = TestRepo::new();
     let branches = repo.create_stack(&["picked", "pending", "other"]);

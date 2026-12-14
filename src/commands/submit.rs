@@ -975,12 +975,16 @@ pub fn run(scope: SubmitScope, options: SubmitOptions) -> Result<()> {
 
         let lookup_started_at = Instant::now();
         let lookup_results = runtime.block_on(async {
+            let batch = forge_client
+                .batch_pr_heads(lookup_inputs.iter().filter_map(|(_, n, _)| *n).collect())
+                .await;
             join_all(lookup_inputs.into_iter().map(
                 |(branch, metadata_pr_number, has_remote_branch)| {
                     discover_existing_pr(
                         forge_client.clone(),
                         branch,
                         metadata_pr_number,
+                        metadata_pr_number.and_then(|n| batch.get(&n).cloned()),
                         has_remote_branch,
                     )
                 },
@@ -3212,14 +3216,17 @@ async fn discover_existing_pr(
     forge_client: ForgeClient,
     branch: String,
     metadata_pr_number: Option<u64>,
+    prefetched: Option<PrInfoWithHead>,
     has_remote_branch: bool,
 ) -> Result<ExistingPrLookup> {
     let mut existing_pr = None;
     let had_metadata_pr = metadata_pr_number.is_some();
 
-    if let Some(pr_number) = metadata_pr_number
-        && let Ok(pr) = forge_client.get_pr_with_head(pr_number).await
-    {
+    let live = match (prefetched, metadata_pr_number) {
+        (None, Some(number)) => forge_client.get_pr_with_head(number).await.ok(),
+        (pr, _) => pr,
+    };
+    if let Some(pr) = live {
         let state = pr.info.state.to_ascii_lowercase();
         if pr.head == branch && matches!(state.as_str(), "open" | "opened") {
             existing_pr = Some(pr);

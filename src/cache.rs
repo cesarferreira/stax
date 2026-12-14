@@ -60,7 +60,7 @@ fn cache_lock_path(cache_path: &Path) -> PathBuf {
     parent.join(format!(".{file_name}.lock"))
 }
 
-fn load_json_unlocked<T>(path: &Path) -> Result<T>
+pub(crate) fn load_json_unlocked<T>(path: &Path) -> Result<T>
 where
     T: DeserializeOwned + Default,
 {
@@ -73,6 +73,17 @@ where
     };
     serde_json::from_slice(&contents)
         .with_context(|| format!("failed to parse cache {}", path.display()))
+}
+
+/// Rebuildable performance hints need atomic visibility, not crash durability.
+/// Serialize before writing so a large stack doesn't issue a syscall per token.
+pub(crate) fn store_hint(path: &Path, value: &impl Serialize) -> Result<()> {
+    let dir = path.parent().context("cache path has no parent")?;
+    fs::create_dir_all(dir)?;
+    let mut file = NamedTempFile::new_in(dir)?;
+    file.write_all(&serde_json::to_vec(value)?)?;
+    file.persist(path)?;
+    Ok(())
 }
 
 fn persist_json_atomic<T>(path: &Path, value: &T) -> Result<()>

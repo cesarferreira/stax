@@ -68,16 +68,16 @@ pub fn run(
     let repo = GitRepo::open()?;
     let current = repo.current_branch()?;
     let stack = Stack::load(&repo)?;
-    let workdir = repo.workdir()?;
-    let config = Config::load()?;
+    let config = Config::load_for_repo(repo.workdir()?)?;
     let has_tracked = stack.branches.len() > 1;
     let cache_dir = repo.common_git_dir()?;
 
     let remote_info = RemoteInfo::from_repo(&repo, &config).ok();
-    let remote_branches = remote::get_remote_branches(workdir, config.remote_name())
-        .unwrap_or_default()
-        .into_iter()
-        .collect::<HashSet<_>>();
+    let remote_branches = remote::get_existing_remote_branches_from_repo(
+        repo.inner(),
+        config.remote_name(),
+        &stack.branches.keys().cloned().collect::<Vec<_>>(),
+    );
 
     // By default show all branches. Use --current to show only current stack.
     let allowed_branches = if let Some(ref filter) = stack_filter {
@@ -445,7 +445,6 @@ pub fn run(
 
     // Show legend and restack hint
     let needs_restack = stack.needs_restack();
-    let config = Config::load().unwrap_or_default();
     if !quiet && config.ui.tips {
         println!();
         // Always show the legend when there are tracked branches

@@ -327,7 +327,7 @@ fn stale_entry_from(worktree: &crate::git::repo::WorktreeInfo) -> StaleEntry {
 fn classify_candidate(
     repo: &GitRepo,
     detail: &crate::commands::worktree::shared::WorktreeDetails,
-    trunk_patches: &mut std::collections::HashMap<String, HashSet<String>>,
+    trunk_patches: &mut std::collections::HashMap<String, crate::git::repo::TrunkPatches>,
 ) -> Result<Option<CleanupKind>> {
     if detail.info.is_main || detail.info.is_prunable {
         return Ok(None);
