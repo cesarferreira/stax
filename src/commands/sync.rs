@@ -3913,11 +3913,11 @@ fn refresh_imported_branches(
                 );
             }
         } else {
-            let output = Command::new("git")
-                .args(["update-ref", &format!("refs/heads/{}", branch), &remote_ref])
-                .current_dir(workdir)
-                .output()
-                .with_context(|| format!("Failed to update imported branch '{}'", branch))?;
+            let output = crate::git::command::output(
+                workdir,
+                &["update-ref", &format!("refs/heads/{}", branch), &remote_ref],
+            )
+            .with_context(|| format!("Failed to update imported branch '{}'", branch))?;
 
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -3945,11 +3945,9 @@ fn refresh_imported_branches(
 }
 
 fn worktree_dirty(workdir: &Path) -> Result<bool> {
-    let output = Command::new("git")
-        .args(["status", "--porcelain", "--untracked-files=all"])
-        .current_dir(workdir)
-        .output()
-        .context("Failed to inspect imported branch worktree")?;
+    let output =
+        crate::git::command::output(workdir, &["status", "--porcelain", "--untracked-files=all"])
+            .context("Failed to inspect imported branch worktree")?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -4424,7 +4422,7 @@ pub(super) fn find_merged_branches(
             by_merge_base.entry(mb).or_default().push(branch);
         }
 
-        for (merge_base, branches) in by_merge_base {
+        for (merge_base, mut branches) in by_merge_base {
             let trunk_range = format!("{}..{}", merge_base, trunk);
             let trunk_count = match repo.rev_list_count(workdir, &trunk_range) {
                 Ok(c) => c,
@@ -4477,16 +4475,16 @@ pub(super) fn find_merged_branches(
                 }
             };
 
+            repo.prioritize_patch_tips(&mut branches);
             for branch in branches {
-                let branch_range = format!("{}..{}", merge_base, branch);
-                let branch_patch_ids = match repo.patch_ids_for_range(workdir, &branch_range) {
-                    Ok(ids) => ids,
-                    Err(_) => continue,
+                let Ok(Some(pairs)) =
+                    repo.branch_patch_pairs(workdir, &merge_base, &branch, Some(&trunk_patch_ids))
+                else {
+                    continue;
                 };
-                if branch_patch_ids.is_empty()
-                    || trunk_patch_ids
-                        .covers(repo, workdir, &branch_patch_ids)
-                        .unwrap_or(false)
+                if trunk_patch_ids
+                    .covers_pairs(repo, workdir, pairs)
+                    .unwrap_or(false)
                 {
                     merged.push(MergedBranchInfo {
                         branch,
@@ -4617,15 +4615,15 @@ pub(super) fn find_upstream_gone_branches(
     workdir: &std::path::Path,
     trunk: &str,
 ) -> Result<Vec<String>> {
-    let output = Command::new("git")
-        .args([
+    let output = crate::git::command::output(
+        workdir,
+        &[
             "for-each-ref",
             "--format=%(refname:short)%00%(upstream:short)%00%(upstream:track)",
             "refs/heads",
-        ])
-        .current_dir(workdir)
-        .output()
-        .context("Failed to list local branches with upstream tracking info")?;
+        ],
+    )
+    .context("Failed to list local branches with upstream tracking info")?;
 
     let mut branches = std::collections::BTreeSet::new();
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -4660,10 +4658,7 @@ pub(super) fn local_branch_exists(workdir: &std::path::Path, branch: &str) -> bo
 
 fn git_ref_exists(workdir: &Path, refname: &str) -> bool {
     let commit_ref = format!("{}^{{commit}}", refname);
-    Command::new("git")
-        .args(["rev-parse", "--verify", "--quiet", &commit_ref])
-        .current_dir(workdir)
-        .output()
+    crate::git::command::output(workdir, &["rev-parse", "--verify", "--quiet", &commit_ref])
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
@@ -4849,10 +4844,7 @@ fn attempt_local_branch_delete(
     workdir: &std::path::Path,
     branch: &str,
 ) -> LocalBranchDeleteOutcome {
-    let local_output = Command::new("git")
-        .args(["branch", "-D", branch])
-        .current_dir(workdir)
-        .output();
+    let local_output = crate::git::command::output(workdir, &["branch", "-D", branch]);
 
     match local_output {
         Ok(out) => {
@@ -5049,10 +5041,7 @@ fn checkout_branch_for_cleanup(
         }
     }
 
-    let output = Command::new("git")
-        .args(["checkout", branch])
-        .current_dir(workdir)
-        .output()
+    let output = crate::git::command::output(workdir, &["checkout", branch])
         .map_err(|e| format!("git checkout '{}' failed: {}", branch, e))?;
 
     if output.status.success() {

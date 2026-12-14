@@ -2,7 +2,6 @@ use crate::git::GitRepo;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::path::Path;
-use std::process::Command;
 
 /// How a branch was determined to be merged.
 #[derive(Debug, Clone, PartialEq)]
@@ -40,17 +39,17 @@ pub fn find_ancestor_merged_branches(
     let mut merged: Vec<String> = Vec::new();
 
     // Method 1: git branch --merged <trunk>
-    let output = Command::new("git")
-        .args([
+    let output = crate::git::command::output(
+        workdir,
+        &[
             "for-each-ref",
             "--merged",
             trunk,
             "--format=%(refname:short)",
             "refs/heads",
-        ])
-        .current_dir(workdir)
-        .output()
-        .context("Failed to list merged branches")?;
+        ],
+    )
+    .context("Failed to list merged branches")?;
 
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let branch = line.trim();
@@ -62,16 +61,16 @@ pub fn find_ancestor_merged_branches(
 
     // Method 1b: git branch --merged <remote/trunk> (handles stale local trunk)
     if let Some(remote_ref) = remote_trunk_ref {
-        let output = Command::new("git")
-            .args([
+        let output = crate::git::command::output(
+            workdir,
+            &[
                 "for-each-ref",
                 "--merged",
                 remote_ref,
                 "--format=%(refname:short)",
                 "refs/heads",
-            ])
-            .current_dir(workdir)
-            .output();
+            ],
+        );
         if let Ok(output) = output {
             for line in String::from_utf8_lossy(&output.stdout).lines() {
                 let branch = line.trim();
@@ -127,7 +126,9 @@ pub fn find_merged_branches_all(
     // integrated even though it is not an ancestor.
     let already_merged: HashSet<String> = merged.iter().map(|m| m.branch.clone()).collect();
     let mut trunk_patches = std::collections::HashMap::new();
-    for branch in repo.list_branches()? {
+    let mut candidates = repo.list_branches()?;
+    repo.prioritize_patch_tips(&mut candidates);
+    for branch in candidates {
         if branch == trunk || already_merged.contains(&branch) {
             continue;
         }
@@ -150,15 +151,15 @@ pub fn find_merged_branches_all(
 ///
 /// Requires recent fetch data; results reflect the last `git fetch`.
 pub fn find_upstream_gone_branches(workdir: &Path, trunk: &str) -> Result<Vec<String>> {
-    let output = Command::new("git")
-        .args([
+    let output = crate::git::command::output(
+        workdir,
+        &[
             "for-each-ref",
             "--format=%(refname:short)%00%(upstream:short)%00%(upstream:track)",
             "refs/heads",
-        ])
-        .current_dir(workdir)
-        .output()
-        .context("Failed to list local branches with upstream tracking info")?;
+        ],
+    )
+    .context("Failed to list local branches with upstream tracking info")?;
 
     let mut branches: std::collections::BTreeSet<String> = Default::default();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
@@ -195,10 +196,7 @@ pub fn has_unique_commits_since_any_base(
 ) -> Result<bool> {
     for base in bases {
         let range = format!("{}..{}", base, branch);
-        let output = Command::new("git")
-            .args(["rev-list", "--count", &range])
-            .current_dir(workdir)
-            .output()
+        let output = crate::git::command::output(workdir, &["rev-list", "--count", &range])
             .with_context(|| format!("Failed to count unique commits for '{}'", branch))?;
 
         if !output.status.success() {
@@ -226,15 +224,15 @@ pub fn find_stale_branches(
     stale_days: u64,
     exclude_set: &HashSet<String>,
 ) -> Result<Vec<StaleBranchInfo>> {
-    let output = Command::new("git")
-        .args([
+    let output = crate::git::command::output(
+        workdir,
+        &[
             "for-each-ref",
             "--format=%(refname:short)%00%(committerdate:unix)",
             "refs/heads",
-        ])
-        .current_dir(workdir)
-        .output()
-        .context("Failed to list branches with commit dates")?;
+        ],
+    )
+    .context("Failed to list branches with commit dates")?;
 
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

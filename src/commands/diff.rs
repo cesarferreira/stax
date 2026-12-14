@@ -1,8 +1,7 @@
 use crate::engine::Stack;
-use crate::git::GitRepo;
+use crate::git::{GitRepo, command};
 use anyhow::Result;
 use colored::Colorize;
-use std::process::Command;
 
 pub fn run(stack_filter: Option<String>, all: bool) -> Result<()> {
     let repo = GitRepo::open()?;
@@ -43,70 +42,93 @@ pub fn run(stack_filter: Option<String>, all: bool) -> Result<()> {
         return Ok(());
     }
 
-    for branch in &branches {
-        let info = stack.branches.get(branch);
-        let parent = info.and_then(|b| b.parent.clone());
-        let needs_restack = info.map(|b| b.needs_restack).unwrap_or(false);
-
-        let Some(parent) = parent else {
-            continue;
-        };
-
-        let restack_marker = if needs_restack { " ⟳" } else { "" };
-        println!(
-            "\n{} {}{}",
-            "Diff".cyan(),
-            format!("{}..{}", parent, branch).bold(),
-            restack_marker.yellow()
-        );
-
-        let output = Command::new("git")
-            .args(["diff", "--stat", &format!("{}..{}", parent, branch)])
-            .current_dir(workdir)
-            .output()?;
-
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if stdout.trim().is_empty() {
-                println!("{}", "  (no changes)".dimmed());
-            } else {
-                for line in stdout.lines() {
-                    println!("  {}", line);
-                }
-            }
-        }
-    }
-
     let aggregate_stack = if show_all {
         stack.current_stack(&current)
     } else {
         stack.current_stack(&target)
     };
-
-    let top = aggregate_stack
-        .iter()
-        .rev()
-        .find(|b| *b != &stack.trunk)
-        .cloned();
-
-    if let Some(top) = top {
-        println!("\n{}", "Aggregate stack diff".cyan());
-        let output = Command::new("git")
-            .args(["diff", "--stat", &format!("{}..{}", stack.trunk, top)])
-            .current_dir(workdir)
-            .output()?;
-
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if stdout.trim().is_empty() {
-                println!("{}", "  (no changes)".dimmed());
+    let mut pairs = Vec::new();
+    for branch in &branches {
+        if let Some(parent) = stack.branches[branch].parent.as_deref() {
+            pairs.push((parent, branch.as_str()));
+        }
+    }
+    if let Some(top) = aggregate_stack.iter().rev().find(|b| *b != &stack.trunk) {
+        pairs.push((&stack.trunk, top));
+    }
+    let stats = batch_stats(&repo, &pairs);
+    for (i, (parent, branch)) in pairs.iter().enumerate() {
+        if i == branches.len() {
+            println!("\n{}", "Aggregate stack diff".cyan());
+        } else {
+            let marker = if stack.branches[*branch].needs_restack {
+                " ⟳"
             } else {
-                for line in stdout.lines() {
-                    println!("  {}", line);
-                }
+                ""
+            };
+            println!(
+                "\n{} {}{}",
+                "Diff".cyan(),
+                format!("{parent}..{branch}").bold(),
+                marker.yellow()
+            );
+        }
+        let fallback;
+        let stdout = if let Some(stats) = &stats {
+            stats[i].as_str()
+        } else {
+            let output =
+                command::output(workdir, &["diff", "--stat", &format!("{parent}..{branch}")])?;
+            if !output.status.success() {
+                continue;
+            }
+            fallback = String::from_utf8_lossy(&output.stdout).into_owned();
+            &fallback
+        };
+        if stdout.trim().is_empty() {
+            println!("  {}", "(no changes)".dimmed());
+        } else {
+            for line in stdout.lines() {
+                println!("  {line}");
             }
         }
     }
-
     Ok(())
+}
+
+/// With --always even empty comparisons get a header. Require exactly the
+/// requested sequence (including repeated heads), or fall back to git diff.
+fn batch_stats(repo: &GitRepo, pairs: &[(&str, &str)]) -> Option<Vec<String>> {
+    use std::fmt::Write;
+    let config = repo.inner().config().ok()?;
+    if pairs.len() < 2 || config.get_entry("diff.renames").is_ok() {
+        return None;
+    }
+    let mut input = String::new();
+    let mut heads = Vec::with_capacity(pairs.len());
+    for &(base, head) in pairs {
+        let sha = repo.branch_commit(head).ok()?;
+        writeln!(input, "{sha} {}", repo.branch_commit(base).ok()?).ok()?;
+        heads.push(sha);
+    }
+    let output = command::output_with_input(
+        repo.workdir().ok()?,
+        &["diff-tree", "--stdin", "--always", "--stat", "-r", "-M"],
+        input.as_bytes(),
+    )
+    .ok()?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return None;
+    }
+    let mut stats = Vec::<String>::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if line.starts_with(' ') {
+            writeln!(stats.last_mut()?, "{line}").ok()?;
+        } else if heads.get(stats.len())? == line {
+            stats.push(String::new());
+        } else {
+            return None;
+        }
+    }
+    (stats.len() == pairs.len()).then_some(stats)
 }

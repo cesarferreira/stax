@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use git2::Repository;
 use std::path::Path;
-use std::process::Command;
 
 use super::command;
 
@@ -80,27 +79,27 @@ pub fn read_metadata(repo: &Repository, branch: &str) -> Result<Option<String>> 
     }
 }
 
+fn write_blob(workdir: &Path, contents: &str) -> Result<String> {
+    let output = command::output_with_input(
+        workdir,
+        &["hash-object", "-w", "--stdin"],
+        contents.as_bytes(),
+    )?;
+    anyhow::ensure!(
+        output.status.success(),
+        "Failed to write blob: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8(output.stdout)?.trim().to_string())
+}
+
 /// Write metadata JSON for a branch to git refs
 pub fn write_metadata(repo: &Repository, branch: &str, json: &str) -> Result<()> {
     let workdir = repo
         .workdir()
         .context("Repository has no working directory")?;
 
-    // Create blob with json content
-    let mut child = Command::new("git")
-        .args(["hash-object", "-w", "--stdin"])
-        .current_dir(workdir)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()?;
-
-    if let Some(stdin) = child.stdin.as_mut() {
-        use std::io::Write;
-        stdin.write_all(json.as_bytes())?;
-    }
-
-    let output = child.wait_with_output()?;
-    let hash = String::from_utf8(output.stdout)?.trim().to_string();
+    let hash = write_blob(workdir, json)?;
 
     // Update the ref to point to the blob
     let ref_name = metadata_refname(branch);
@@ -171,21 +170,7 @@ pub fn write_trunk(repo: &Repository, trunk: &str) -> Result<()> {
         .workdir()
         .context("Repository has no working directory")?;
 
-    // Create blob with trunk name
-    let mut child = Command::new("git")
-        .args(["hash-object", "-w", "--stdin"])
-        .current_dir(workdir)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()?;
-
-    if let Some(stdin) = child.stdin.as_mut() {
-        use std::io::Write;
-        stdin.write_all(trunk.as_bytes())?;
-    }
-
-    let output = child.wait_with_output()?;
-    let hash = String::from_utf8(output.stdout)?.trim().to_string();
+    let hash = write_blob(workdir, trunk)?;
 
     // Update the ref
     command::status(workdir, &["update-ref", STAX_TRUNK_REF, &hash])
@@ -210,21 +195,7 @@ pub fn read_prev_branch(repo: &Repository) -> Result<Option<String>> {
 
 /// Write the previous branch (for `stax prev` command)
 pub fn write_prev_branch_at(workdir: &Path, branch: &str) -> Result<()> {
-    // Create blob with branch name
-    let mut child = Command::new("git")
-        .args(["hash-object", "-w", "--stdin"])
-        .current_dir(workdir)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()?;
-
-    if let Some(stdin) = child.stdin.as_mut() {
-        use std::io::Write;
-        stdin.write_all(branch.as_bytes())?;
-    }
-
-    let output = child.wait_with_output()?;
-    let hash = String::from_utf8(output.stdout)?.trim().to_string();
+    let hash = write_blob(workdir, branch)?;
 
     // Update the ref
     command::status(workdir, &["update-ref", STAX_PREV_BRANCH_REF, &hash])

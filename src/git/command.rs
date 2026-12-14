@@ -47,6 +47,34 @@ pub(crate) fn output(cwd: &Path, args: &[&str]) -> std::io::Result<Output> {
     })
 }
 
+/// Drain stdout while feeding stdin: either pipe can exceed the OS buffer.
+pub(crate) fn output_with_input(
+    cwd: &Path,
+    args: &[&str],
+    input: &[u8],
+) -> std::io::Result<Output> {
+    use std::io::Write;
+    use std::process::Stdio;
+    timed(cwd, args, || {
+        let mut child = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(move || stdin.write_all(input));
+            let output = child.wait_with_output()?;
+            writer
+                .join()
+                .map_err(|_| std::io::Error::other("git stdin writer panicked"))??;
+            Ok(output)
+        })
+    })
+}
+
 /// Like [`output`], but git never lazily fetches missing objects from a promisor remote.
 ///
 /// In a partial clone (`--filter=blob:none`), `git log -p` over a range downloads every

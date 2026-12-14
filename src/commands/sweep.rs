@@ -11,7 +11,6 @@ use colored::Colorize;
 use dialoguer::{Confirm, theme::ColorfulTheme};
 use serde::Serialize;
 use std::collections::HashSet;
-use std::process::Command;
 
 const DEFAULT_STALE_DAYS: u64 = 30;
 
@@ -601,10 +600,7 @@ fn reparent_children_to_trunk(
 }
 
 fn delete_branch_subprocess(workdir: &std::path::Path, branch: &str) -> Result<()> {
-    let output = Command::new("git")
-        .args(["branch", "-D", branch])
-        .current_dir(workdir)
-        .output()
+    let output = crate::git::command::output(workdir, &["branch", "-D", branch])
         .with_context(|| format!("Failed to delete branch '{}'", branch))?;
 
     if !output.status.success() {

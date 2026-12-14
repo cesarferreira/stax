@@ -9,7 +9,7 @@ use crate::remote::{ForgeType, RemoteInfo};
 use anyhow::Result;
 use colored::Colorize;
 use git2::BranchType;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -217,10 +217,24 @@ pub fn run_validate() -> Result<()> {
     println!();
 
     // 1. Orphaned metadata - refs exist for deleted branches
-    let mut orphaned: Vec<String> = Vec::new();
+    let mut orphaned = Vec::new();
+    let mut invalid = Vec::new();
+    let mut metadata = HashMap::new();
     for name in &tracked {
         if repo.inner().find_branch(name, BranchType::Local).is_err() {
-            orphaned.push(name.clone());
+            orphaned.push(name);
+            continue;
+        }
+        if let Some(json) = refs::read_metadata(repo.inner(), name)? {
+            match serde_json::from_str(&json) {
+                Ok(meta) => {
+                    metadata.insert(
+                        name.as_str(),
+                        BranchMetadata::normalize(meta, repo.inner())?,
+                    );
+                }
+                Err(_) => invalid.push(name),
+            }
         }
     }
     if orphaned.is_empty() {
@@ -240,10 +254,7 @@ pub fn run_validate() -> Result<()> {
     // 2. Missing parents - metadata points to non-existent parent
     let mut missing_parents: Vec<(String, String)> = Vec::new();
     for name in &tracked {
-        if orphaned.contains(name) {
-            continue;
-        }
-        if let Some(meta) = BranchMetadata::read(repo.inner(), name)?
+        if let Some(meta) = metadata.get(name.as_str())
             && meta.parent_branch_name != trunk
             && repo.branch_commit(&meta.parent_branch_name).is_err()
         {
@@ -264,33 +275,40 @@ pub fn run_validate() -> Result<()> {
         }
     }
 
-    // 3. Cycle detection - walk parent chains
+    // None means on this walk. Memoize the result even for branches leading
+    // into cycles, so every affected starting branch still gets a diagnostic.
+    let mut outcomes: HashMap<&str, Option<bool>> = HashMap::new();
+    let mut path = Vec::new();
     let mut has_cycle = false;
     for name in &tracked {
-        if orphaned.contains(name) {
-            continue;
+        let mut current = name.as_str();
+        let cyclic = loop {
+            if current == trunk {
+                break false;
+            }
+            let Some(meta) = metadata.get(current) else {
+                break false;
+            };
+            if let Some(&result) = outcomes.get(current) {
+                break result.unwrap_or(true);
+            }
+            outcomes.insert(current, None);
+            path.push(current);
+            current = &meta.parent_branch_name;
+        };
+        for visited in path.drain(..) {
+            outcomes.insert(visited, Some(cyclic));
         }
-        let mut visited = HashSet::new();
-        let mut current = name.clone();
-        visited.insert(current.clone());
-
-        while let Some(meta) = BranchMetadata::read(repo.inner(), &current)? {
-            if meta.parent_branch_name == trunk {
-                break;
+        if cyclic {
+            if !has_cycle {
+                issues += 1;
             }
-            if !visited.insert(meta.parent_branch_name.clone()) {
-                if !has_cycle {
-                    issues += 1;
-                }
-                has_cycle = true;
-                println!(
-                    "{} Cycle detected involving '{}'",
-                    "FAIL".red(),
-                    name.yellow()
-                );
-                break;
-            }
-            current = meta.parent_branch_name;
+            has_cycle = true;
+            println!(
+                "{} Cycle detected involving '{}'",
+                "FAIL".red(),
+                name.yellow()
+            );
         }
     }
     if !has_cycle {
@@ -298,17 +316,6 @@ pub fn run_validate() -> Result<()> {
     }
 
     // 4. Invalid metadata - unparseable JSON
-    let mut invalid: Vec<String> = Vec::new();
-    for name in &tracked {
-        if orphaned.contains(name) {
-            continue;
-        }
-        if let Some(json) = refs::read_metadata(repo.inner(), name)?
-            && serde_json::from_str::<BranchMetadata>(&json).is_err()
-        {
-            invalid.push(name.clone());
-        }
-    }
     if invalid.is_empty() {
         println!("{} All metadata is valid JSON", "PASS".green());
     } else {
@@ -323,9 +330,19 @@ pub fn run_validate() -> Result<()> {
         }
     }
 
-    // 5. Stale parent revision - needs restack
-    let stack = Stack::load(&repo)?;
-    let needs_restack = stack.needs_restack();
+    // 5. Match Stack::load: missing or untracked parents require restacking.
+    let needs_restack: Vec<_> = tracked
+        .iter()
+        .filter(|name| {
+            let Some(meta) = metadata.get(name.as_str()) else {
+                return false;
+            };
+            **name != trunk
+                && ((meta.parent_branch_name != trunk
+                    && !metadata.contains_key(meta.parent_branch_name.as_str()))
+                    || meta.needs_restack(repo.inner(), name).unwrap_or(false))
+        })
+        .collect();
     if needs_restack.is_empty() {
         println!("{} All branches up to date", "PASS".green());
     } else {
@@ -343,10 +360,7 @@ pub fn run_validate() -> Result<()> {
     // 6. Stale parent boundary - recorded behind the real merge-base
     let mut stale_boundaries: Vec<String> = Vec::new();
     for name in &tracked {
-        if orphaned.contains(name) {
-            continue;
-        }
-        if let Some(meta) = BranchMetadata::read(repo.inner(), name)?
+        if let Some(meta) = metadata.get(name.as_str())
             && meta.stale_boundary_repair(repo.inner(), name).is_some()
         {
             stale_boundaries.push(name.clone());

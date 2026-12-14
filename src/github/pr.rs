@@ -1007,13 +1007,39 @@ impl GitHubClient {
             );
             self.record_api_call("graphql.pr_batch");
             let payload = serde_json::json!({"query": query, "variables": {"owner": self.owner, "name": self.repo}});
-            let Ok(mut data) = self.graphql_data::<serde_json::Value>(payload).await else {
-                // A missing PR can fail this group without affecting later aliases.
+            // Octocrab's graphql helper discards all data on a partial error.
+            // Keep unrelated aliases, but never trust an errored field or a
+            // response whose errors cannot be attributed to one alias.
+            let Ok(mut response) = self
+                .octocrab
+                .post::<_, serde_json::Value>("/graphql", Some(&payload))
+                .await
+            else {
                 continue;
             };
-            let Some(repo) = data.get_mut("repository").and_then(|v| v.as_object_mut()) else {
-                break;
+            let errors = response
+                .get_mut("errors")
+                .map(serde_json::Value::take)
+                .unwrap_or_default();
+            let Some(repo) = response
+                .pointer_mut("/data/repository")
+                .and_then(|v| v.as_object_mut())
+            else {
+                continue;
             };
+            if !errors.is_null() {
+                let Some(errors) = errors.as_array() else {
+                    continue;
+                };
+                for error in errors {
+                    let path = &error["path"];
+                    let Some(alias) = path[1].as_str().filter(|_| path[0] == "repository") else {
+                        repo.clear();
+                        break;
+                    };
+                    repo.remove(alias);
+                }
+            }
             for &n in group {
                 if let Some(value) = repo.remove(&format!("pr{n}"))
                     && value["number"].as_u64() == Some(n)
@@ -2656,7 +2682,11 @@ mod tests {
             .and(path("/graphql"))
             .and(body_string_contains("pr1: pullRequest(number: 1)"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "errors": [{"message":"Missing PR"}], "data":{"repository":{"pr1":null}}
+                "errors": [{"message":"Missing PR", "path":["repository","pr1","title"]}],
+                "data":{"repository":{
+                    "pr1":{"number":1,"state":"OPEN","isDraft":false,"title":"Incomplete","baseRefName":"main","headRefName":"bad","headRepositoryOwner":{"login":"fork"}},
+                    "pr2":{"number":2,"state":"OPEN","isDraft":false,"title":"Valid","baseRefName":"main","headRefName":"valid","headRepositoryOwner":{"login":"fork"}}
+                }}
             })))
             .expect(1)
             .mount(&server)
@@ -2668,7 +2698,8 @@ mod tests {
             }))).expect(1).mount(&server).await;
         let client = create_test_client(&server).await;
         let result = client.batch_pr_heads((1..=22).collect()).await;
-        assert_eq!(result.len(), 1);
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[&2].head, "valid");
         assert_eq!(result[&21].head, "topic");
     }
 

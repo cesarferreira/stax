@@ -274,10 +274,7 @@ pub fn get_remote_url(workdir: &Path, remote: &str) -> Result<String> {
         return Ok(url);
     }
 
-    let output = Command::new("git")
-        .args(["remote", "get-url", remote])
-        .current_dir(workdir)
-        .output()
+    let output = crate::git::command::output(workdir, &["remote", "get-url", remote])
         .context("Failed to get remote URL")?;
 
     if !output.status.success() {
@@ -306,10 +303,7 @@ pub fn get_remote_url(workdir: &Path, remote: &str) -> Result<String> {
 }
 
 pub fn get_remote_branches(workdir: &Path, remote: &str) -> Result<Vec<String>> {
-    let output = Command::new("git")
-        .args(["branch", "-r", "--format=%(refname)"])
-        .current_dir(workdir)
-        .output()
+    let output = crate::git::command::output(workdir, &["branch", "-r", "--format=%(refname)"])
         .context("Failed to list remote branches")?;
 
     let prefix = format!("refs/remotes/{}/", remote);
