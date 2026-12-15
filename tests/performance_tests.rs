@@ -35,6 +35,32 @@ fn diff_batches_renames_empty_edges_and_repeated_heads() {
 }
 
 #[test]
+fn staged_amend_skips_status_and_leaves_unstaged_edits_alone() {
+    let repo = TestRepo::new();
+    repo.create_stack(&["amend-target"]);
+    repo.create_file("change.txt", "staged");
+    repo.git(&["add", "change.txt"]).assert_success();
+    repo.create_file("change.txt", "unstaged");
+    let out = repo.run_stax(&["--trace", "m"]);
+    out.assert_success();
+    let trace = TestRepo::stderr(&out);
+    assert!(!trace.contains("git status"), "{trace}");
+    assert_eq!(
+        trace.matches("git diff --cached --quiet").count(),
+        1,
+        "{trace}"
+    );
+    assert_eq!(
+        TestRepo::stdout(&repo.git(&["show", "HEAD:change.txt"])),
+        "staged"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("change.txt")).unwrap(),
+        "unstaged"
+    );
+}
+
+#[test]
 fn trace_reports_commit_time_without_the_message() {
     let repo = TestRepo::new();
     repo.create_stack(&["trace-commit"]);

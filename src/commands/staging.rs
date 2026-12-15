@@ -63,7 +63,7 @@ impl ContinueLabel {
 /// changes. Returns the chosen action. `non_tty_hint` is the actionable
 /// message shown when stderr isn't a TTY (e.g. `"Use git add or stax modify -a"`).
 pub fn prompt_action(
-    workdir: &Path,
+    change_count: usize,
     continue_label: ContinueLabel,
     non_tty_hint: &str,
 ) -> Result<StagingAction> {
@@ -71,7 +71,6 @@ pub fn prompt_action(
         bail!("No files staged. {}", non_tty_hint);
     }
 
-    let change_count = count_uncommitted_changes(workdir);
     let stage_all_label = if change_count > 0 {
         format!("Stage all changes ({} files modified)", change_count)
     } else {
@@ -124,19 +123,27 @@ pub fn stage_patch(workdir: &Path) -> Result<()> {
 pub fn is_staging_area_empty(workdir: &Path) -> Result<bool> {
     let status = command::status(workdir, &["diff", "--cached", "--quiet"])
         .context("Failed to check staged changes")?;
-    Ok(status.success())
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!("git diff --cached --quiet failed: {status}"),
+    }
 }
 
 /// Count files with uncommitted changes (staged + unstaged + untracked).
-pub fn count_uncommitted_changes(workdir: &Path) -> usize {
-    command::output(workdir, &["status", "--porcelain"])
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .filter(|l| !l.is_empty())
-                .count()
-        })
-        .unwrap_or(0)
+pub fn count_uncommitted_changes(workdir: &Path) -> Result<usize> {
+    let output = command::output(workdir, &["status", "--porcelain"])?;
+    if !output.status.success() {
+        bail!(
+            "git status failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output
+        .stdout
+        .split(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .count())
 }
 
 /// True when the working tree has any uncommitted changes at all.
