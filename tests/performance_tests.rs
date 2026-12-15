@@ -35,6 +35,23 @@ fn diff_batches_renames_empty_edges_and_repeated_heads() {
 }
 
 #[test]
+fn trace_reports_commit_time_without_the_message() {
+    let repo = TestRepo::new();
+    repo.create_stack(&["trace-commit"]);
+    repo.create_file("change", "staged");
+    repo.git(&["add", "change"]).assert_success();
+    let out = repo.run_stax(&["--trace", "m", "-m", "private commit subject"]);
+    out.assert_success();
+    let trace = TestRepo::stderr(&out);
+    assert!(
+        trace.contains("git commit --amend -m <redacted>"),
+        "{trace}"
+    );
+    assert!(!trace.contains("private commit subject"));
+    assert!(!TestRepo::stdout(&out).contains("[trace]"));
+}
+
+#[test]
 fn trace_reports_git_subprocess_count_and_total_time() {
     let repo = TestRepo::new();
     repo.create_stack(&["trace-a", "trace-b"]);

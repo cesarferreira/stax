@@ -15,12 +15,12 @@
 //! - `-a/--all` flags on the caller should bypass this module; it only runs
 //!   when the index is empty and `--all` wasn't supplied.
 
+use crate::git::command;
 use anyhow::{Context, Result, bail};
 use colored::Colorize;
 use console::Term;
 use dialoguer::{Select, theme::ColorfulTheme};
 use std::path::Path;
-use std::process::Command;
 
 /// The user's choice from the staging prompt, or the implied action for
 /// non-TTY callers (`Abort`, which maps to a bail with an actionable error).
@@ -101,11 +101,7 @@ pub fn prompt_action(
 
 /// Run `git add -A` to stage tracked, modified, and untracked files.
 pub fn stage_all(workdir: &Path) -> Result<()> {
-    let status = Command::new("git")
-        .args(["add", "-A"])
-        .current_dir(workdir)
-        .status()
-        .context("Failed to run git add -A")?;
+    let status = command::status(workdir, &["add", "-A"]).context("Failed to run git add -A")?;
     if !status.success() {
         bail!("Failed to stage changes");
     }
@@ -116,11 +112,8 @@ pub fn stage_all(workdir: &Path) -> Result<()> {
 /// drive the hunk selector. Returns when git exits; callers should then
 /// re-check whether anything was staged via [`is_staging_area_empty`].
 pub fn stage_patch(workdir: &Path) -> Result<()> {
-    let status = Command::new("git")
-        .args(["add", "--patch"])
-        .current_dir(workdir)
-        .status()
-        .context("Failed to run git add --patch")?;
+    let status =
+        command::status(workdir, &["add", "--patch"]).context("Failed to run git add --patch")?;
     if !status.success() {
         bail!("git add --patch exited with an error");
     }
@@ -129,20 +122,14 @@ pub fn stage_patch(workdir: &Path) -> Result<()> {
 
 /// True when the index has no changes relative to HEAD.
 pub fn is_staging_area_empty(workdir: &Path) -> Result<bool> {
-    let status = Command::new("git")
-        .args(["diff", "--cached", "--quiet"])
-        .current_dir(workdir)
-        .status()
+    let status = command::status(workdir, &["diff", "--cached", "--quiet"])
         .context("Failed to check staged changes")?;
     Ok(status.success())
 }
 
 /// Count files with uncommitted changes (staged + unstaged + untracked).
 pub fn count_uncommitted_changes(workdir: &Path) -> usize {
-    Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(workdir)
-        .output()
+    command::output(workdir, &["status", "--porcelain"])
         .map(|o| {
             String::from_utf8_lossy(&o.stdout)
                 .lines()
@@ -154,10 +141,7 @@ pub fn count_uncommitted_changes(workdir: &Path) -> usize {
 
 /// True when the working tree has any uncommitted changes at all.
 pub fn has_uncommitted_changes(workdir: &Path) -> bool {
-    Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(workdir)
-        .output()
+    command::output(workdir, &["status", "--porcelain"])
         .map(|o| !o.stdout.is_empty())
         .unwrap_or(false)
 }

@@ -4,7 +4,6 @@ use anyhow::{Context, Result};
 use git2::{ConfigLevel, Repository};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -395,14 +394,9 @@ pub fn fetch_remote_refs(workdir: &Path, remote: &str, branches: &[String]) -> R
         anyhow::bail!("fetch_remote_refs: no refs to fetch");
     }
 
-    let output = Command::new("git")
-        .arg("fetch")
-        .arg("--no-tags")
-        .arg(remote)
-        .args(branches.iter().map(|s| s.as_str()))
-        .current_dir(workdir)
-        .output()
-        .context("Failed to run git fetch")?;
+    let mut args = vec!["fetch", "--no-tags", remote];
+    args.extend(branches.iter().map(String::as_str));
+    let output = crate::git::command::output(workdir, &args).context("Failed to run git fetch")?;
 
     if output.status.success() {
         return Ok(());
