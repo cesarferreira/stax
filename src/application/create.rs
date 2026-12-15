@@ -9,7 +9,7 @@ use super::{
 };
 use crate::application::repository::MutationTargets;
 use crate::engine::BranchMetadata;
-use crate::git::GitRepo;
+use crate::git::{GitRepo, command, refs};
 use anyhow::Context;
 
 impl RepositorySession {
@@ -109,41 +109,45 @@ fn create_empty_branch_inner(
         message: format!("Creating branch {branch}"),
     }));
 
-    repo.create_branch_at_commit(&branch, &parent_oid)
-        .map_err(|error| {
-            OperationError::from_source(
-                request.clone(),
-                OperationErrorKind::LocalGit,
-                OperationErrorDetails::Branch {
-                    branch: branch.clone(),
-                },
-                format!("Could not create branch '{branch}'"),
-                "Resolve the Git error and retry",
-                &error,
-                None,
-                OperationSideEffects::None,
-            )
-        })?;
-
     let metadata = BranchMetadata::new(parent, &parent_oid);
-    if let Err(error) = metadata.write(repo.inner(), &branch) {
-        return Err(rollback_created_branch_error(
-            request,
-            &repo,
-            &branch,
-            false,
-            error.context("metadata write failed after branch creation"),
-        ));
-    }
+    if can_create_at_head(&repo, parent, &branch) {
+        create_at_head(request, &repo, &branch, &parent_oid, &metadata)?;
+    } else {
+        repo.create_branch_at_commit(&branch, &parent_oid)
+            .map_err(|error| {
+                OperationError::from_source(
+                    request.clone(),
+                    OperationErrorKind::LocalGit,
+                    OperationErrorDetails::Branch {
+                        branch: branch.clone(),
+                    },
+                    format!("Could not create branch '{branch}'"),
+                    "Resolve the Git error and retry",
+                    &error,
+                    None,
+                    OperationSideEffects::None,
+                )
+            })?;
 
-    if let Err(error) = repo.checkout(&branch) {
-        return Err(rollback_created_branch_error(
-            request,
-            &repo,
-            &branch,
-            true,
-            error.context("checkout failed after branch creation"),
-        ));
+        if let Err(error) = metadata.write(repo.inner(), &branch) {
+            return Err(rollback_created_branch_error(
+                request,
+                &repo,
+                &branch,
+                false,
+                error.context("metadata write failed after branch creation"),
+            ));
+        }
+
+        if let Err(error) = repo.checkout(&branch) {
+            return Err(rollback_created_branch_error(
+                request,
+                &repo,
+                &branch,
+                true,
+                error.context("checkout failed after branch creation"),
+            ));
+        }
     }
 
     Ok(OperationReceipt {
@@ -158,6 +162,77 @@ fn create_empty_branch_inner(
         warnings: result.warnings,
         side_effects: OperationSideEffects::RepositoryChanged,
     })
+}
+
+// Git avoids rewriting the index for an implicit start point. Never use
+// this path for another parent, a conflicted index or custom tracking rules.
+fn can_create_at_head(repo: &GitRepo, parent: &str, branch: &str) -> bool {
+    let git = repo.inner();
+    git.state() == git2::RepositoryState::Clean
+        && git
+            .head()
+            .is_ok_and(|r| r.is_branch() && r.shorthand().ok() == Some(parent))
+        && git2::Reference::is_valid_name(&format!("refs/heads/{branch}"))
+        && refs::metadata_ref_oid(git, branch).is_none()
+        && git
+            .config()
+            .is_ok_and(|cfg| cfg.get_entry("branch.autoSetupMerge").is_err())
+        && git.index().is_ok_and(|index| !index.has_conflicts())
+}
+
+fn create_at_head(
+    request: &OperationRequest,
+    repo: &GitRepo,
+    branch: &str,
+    parent_oid: &str,
+    metadata: &BranchMetadata,
+) -> Result<(), OperationError> {
+    let failure = |error: anyhow::Error, effects| {
+        OperationError::from_source(
+            request.clone(),
+            OperationErrorKind::LocalGit,
+            OperationErrorDetails::Branch {
+                branch: branch.to_owned(),
+            },
+            format!("Could not create branch '{branch}'"),
+            "Inspect the branch and working tree before retrying",
+            &error,
+            None,
+            effects,
+        )
+    };
+    let cwd = repo
+        .workdir()
+        .map_err(|e| failure(e, OperationSideEffects::None))?;
+    // post-checkout must see the metadata just as on the explicit-parent path.
+    let json = serde_json::to_string(metadata)
+        .map_err(|e| failure(e.into(), OperationSideEffects::None))?;
+    let hash = refs::reserve_metadata(cwd, branch, parent_oid, &json)
+        .map_err(|e| failure(e, OperationSideEffects::None))?;
+    let result = command::output(cwd, &["checkout", "-b", branch])
+        .context("Failed to run git checkout")
+        .and_then(|output| {
+            anyhow::ensure!(
+                output.status.success(),
+                "git checkout -b failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            Ok(())
+        });
+    if let Err(error) = result {
+        // A failing post-checkout hook may have already switched branches.
+        // Do not delete an existing branch, its metadata or the user's work.
+        return match refs::release_metadata(cwd, branch, &hash) {
+            Ok(()) => Err(failure(error, OperationSideEffects::None)),
+            Err(rollback) => Err(failure(
+                error.context(format!(
+                    "Checkout failed and metadata was retained: {rollback:#}"
+                )),
+                OperationSideEffects::RepositoryChanged,
+            )),
+        };
+    }
+    Ok(())
 }
 
 fn reject_branch_conflict(
