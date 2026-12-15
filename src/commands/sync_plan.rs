@@ -303,7 +303,7 @@ pub fn run(options: SyncPlanOptions) -> Result<()> {
     let repo = GitRepo::open()?;
     let workdir = repo.workdir()?.to_path_buf();
     let sync_started_at = std::time::Instant::now();
-    let config = Config::load()?;
+    let config = Config::load_for_repo(&workdir)?;
     let remote_name = config.remote_name().to_string();
     let trunk = repo.trunk_branch()?;
     let remote_trunk_ref = format!("{}/{}", remote_name, trunk);
@@ -361,16 +361,30 @@ pub fn run(options: SyncPlanOptions) -> Result<()> {
         println!();
     }
 
-    // --- Probe remote (ls-remote; read-only, no FETCH_HEAD writes) ---
+    // Probe the remote while reading independent local state. Keep forge
+    // metadata lookups on the calling thread and never share Git handles.
+    let (probe, stack, current, dirty) = std::thread::scope(|scope| {
+        let heads = scope.spawn(|| remote::ls_remote_head_oids(&workdir, &remote_name));
+        let status = scope.spawn(|| {
+            crate::git::command::output(&workdir, &["status", "--porcelain"])
+                .is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
+        });
+        let stack = Stack::load(&repo);
+        let current = repo.current_branch();
+        (heads.join(), stack, current, status.join())
+    });
+    let dirty = dirty.map_err(|_| anyhow::anyhow!("git status thread panicked"))?;
     let mut use_cached_remote = false;
-    let mut remote_heads_by_branch: Option<std::collections::HashMap<String, String>> = None;
+    let mut remote_heads_by_branch = None;
     let (remote_head_oid, remote_branch_set): (Option<String>, HashSet<String>) =
-        match remote::ls_remote_head_oids(&workdir, &remote_name) {
+        match probe.map_err(|_| anyhow::anyhow!("remote probe thread panicked"))? {
             Ok(heads) => {
                 let trunk_oid = heads.get(&trunk).cloned();
                 let branch_count = heads.len();
-                remote_heads_by_branch = Some(heads.clone());
-                let names: HashSet<String> = heads.into_keys().collect();
+                let names: HashSet<String> = heads.keys().cloned().collect();
+                if get.is_enabled() {
+                    remote_heads_by_branch = Some(heads);
+                }
                 if !quiet {
                     println!(
                         "{}",
@@ -407,15 +421,14 @@ pub fn run(options: SyncPlanOptions) -> Result<()> {
     }
 
     // --- Load stack (in-memory only; no ref writes) ---
-    let mut stack = Stack::load(&repo)?;
-    let current = repo.current_branch()?;
+    let mut stack = stack?;
+    let current = current?;
 
     // Patch PR states in memory BEFORE any &Stack borrows for detection
     patch_stack_pr_states_in_memory(&mut stack, &repo, &config);
 
     // --- Trunk section ---
     let on_trunk = current == trunk;
-    let dirty = repo.is_dirty().unwrap_or(false);
     let trunk_plan = classify_trunk_plan(
         &workdir,
         &trunk,

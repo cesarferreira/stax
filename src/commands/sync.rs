@@ -4375,8 +4375,11 @@ pub(super) fn find_merged_branches(
                 branch: branch.clone(),
                 merge_type: MergeType::Ancestor,
             }),
-            Ok(MergeCheck::NeedsPatches(mb)) => {
-                need_patch_id.push((branch.clone(), mb.to_string()))
+            Ok(MergeCheck::NeedsPatches { base, trunk, tip }) => {
+                evidence
+                    .bases
+                    .insert((trunk.to_string(), tip.to_string()), base.to_string());
+                need_patch_id.push((branch.clone(), base.to_string()))
             }
             Ok(MergeCheck::Unrelated) | Err(_) => {}
         }
@@ -4493,6 +4496,7 @@ pub(super) fn find_merged_branches(
 // evidence. Cached overlap only feeds partial-merge notes; deletion still requires covers_pairs.
 #[derive(Default)]
 struct PatchEvidence {
+    bases: HashMap<(String, String), String>,
     ranges: HashMap<String, RangeEvidence>,
 }
 struct RangeEvidence {
@@ -4574,12 +4578,17 @@ fn find_partially_merged_notes(
         ) {
             PartialMergeReason::PrClosed
         } else {
-            let Ok(merge_base) = repo.merge_base(&trunk, branch) else {
-                continue;
-            };
             let (Ok(trunk_tip), Ok(tip)) = (repo.branch_commit(&trunk), repo.branch_commit(branch))
             else {
                 continue;
+            };
+            // Reuse the earlier graph walk only while both immutable endpoints match.
+            let merge_base = match evidence.bases.get(&(trunk_tip.clone(), tip.clone())) {
+                Some(base) => base.clone(),
+                None => match repo.merge_base_refs(&trunk_tip, &tip) {
+                    Ok(base) => base,
+                    Err(_) => continue,
+                },
             };
             let range = format!("{merge_base}..{trunk_tip}");
             let Ok(group) = evidence.trunk(repo, workdir, &range) else {

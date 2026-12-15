@@ -81,7 +81,11 @@ impl TrunkPatches {
 
 pub(crate) enum MergeCheck {
     Merged,
-    NeedsPatches(git2::Oid),
+    NeedsPatches {
+        base: git2::Oid,
+        trunk: git2::Oid,
+        tip: git2::Oid,
+    },
     Unrelated,
 }
 
@@ -2672,6 +2676,45 @@ Use --auto-stash-pop or stash/commit changes first.",
             .ok()
     }
 
+    /// Find one ordinary file change without materializing a monorepo-wide
+    /// diff. Equal subtrees cost a single OID comparison. A negative answer
+    /// here is inconclusive: Git still decides equality and gitlink changes.
+    fn has_blob_difference(&self, base: &git2::Tree<'_>, head: &git2::Tree<'_>) -> bool {
+        use git2::ObjectType::{Blob, Tree};
+        let mut pending = vec![(base.id(), head.id())];
+        let mut visited = HashSet::new();
+        while let Some((left, right)) = pending.pop() {
+            if left == right || !visited.insert((left, right)) {
+                continue;
+            }
+            let (Ok(a), Ok(b)) = (self.repo.find_tree(left), self.repo.find_tree(right)) else {
+                return false;
+            };
+            for entry in a.iter() {
+                let Some(other) = b.get_name_bytes(entry.name_bytes()) else {
+                    if entry.kind() == Some(Blob) {
+                        return true;
+                    }
+                    continue;
+                };
+                if entry.id() == other.id() && entry.filemode() == other.filemode() {
+                    continue;
+                }
+                match (entry.kind(), other.kind()) {
+                    (Some(Blob), Some(Blob)) => return true,
+                    (Some(Tree), Some(Tree)) => pending.push((entry.id(), other.id())),
+                    _ => {}
+                }
+            }
+            if b.iter()
+                .any(|e| e.kind() == Some(Blob) && a.get_name_bytes(e.name_bytes()).is_none())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Resolve ancestry once and reuse the merge base for patch checks.
     pub(crate) fn patch_candidate(
         &self,
@@ -2689,7 +2732,11 @@ Use --auto-stash-pop or stash/commit changes first.",
             .find_branch(branch, BranchType::Local)?
             .get()
             .peel_to_commit()?;
-        let base = self.repo.merge_base(parent.id(), tip.id());
+        let base = if tip.parent_ids().any(|id| id == parent.id()) {
+            Ok(parent.id())
+        } else {
+            self.repo.merge_base(parent.id(), tip.id())
+        };
         if base.as_ref().is_ok_and(|base| *base == tip.id()) {
             return Ok(MergeCheck::Merged);
         }
@@ -2699,24 +2746,19 @@ Use --auto-stash-pop or stash/commit changes first.",
         let different = shared
             .filter(|tree| tree.id() == parent.tree_id() && tree.id() != tip.tree_id())
             .is_some_and(|tree| {
-                let Ok(head) = tip.tree() else {
-                    return false;
-                };
-                let mut opts = git2::DiffOptions::new();
-                opts.ignore_submodules(true).skip_binary_check(true);
-                self.repo
-                    .diff_tree_to_tree(Some(tree), Some(&head), Some(&mut opts))
-                    .is_ok_and(|diff| {
-                        diff.deltas().any(|delta| {
-                            delta.old_file().mode() != git2::FileMode::Commit
-                                && delta.new_file().mode() != git2::FileMode::Commit
-                        })
-                    })
+                tip.tree()
+                    .is_ok_and(|head| self.has_blob_difference(tree, &head))
             });
         if !different && self.refs_have_no_diff(trunk, branch)? {
             return Ok(MergeCheck::Merged);
         }
-        Ok(base.map_or(MergeCheck::Unrelated, MergeCheck::NeedsPatches))
+        Ok(
+            base.map_or(MergeCheck::Unrelated, |base| MergeCheck::NeedsPatches {
+                base,
+                trunk: parent.id(),
+                tip: tip.id(),
+            }),
+        )
     }
 
     /// Check whether a branch is merged-equivalent to trunk.
@@ -2742,7 +2784,7 @@ Use --auto-stash-pop or stash/commit changes first.",
         let merge_base = match self.patch_candidate(&trunk, branch, shared)? {
             MergeCheck::Merged => return Ok(true),
             MergeCheck::Unrelated => return Ok(false),
-            MergeCheck::NeedsPatches(base) => base.to_string(),
+            MergeCheck::NeedsPatches { base, .. } => base.to_string(),
         };
 
         let cwd = self.workdir()?;
