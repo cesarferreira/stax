@@ -411,20 +411,7 @@ pub fn pick_worktree_interactively(repo: &GitRepo) -> Result<WorktreeInfo> {
         bail!("No worktrees found.");
     }
 
-    let items: Vec<String> = worktrees
-        .iter()
-        .map(|wt| {
-            format!(
-                "{} {:<18} {:<28} {}",
-                if wt.is_current { "*" } else { " " },
-                wt.name,
-                wt.branch
-                    .clone()
-                    .unwrap_or_else(|| "(detached)".to_string()),
-                wt.path.display()
-            )
-        })
-        .collect();
+    let items = worktree_picker_items(&worktrees);
     let default_idx = worktrees.iter().position(|wt| wt.is_current).unwrap_or(0);
     let selection = FuzzySelect::with_theme(&ColorfulTheme::default())
         .with_prompt("Select worktree")
@@ -433,6 +420,33 @@ pub fn pick_worktree_interactively(repo: &GitRepo) -> Result<WorktreeInfo> {
         .interact()?;
 
     Ok(worktrees[selection].clone())
+}
+
+fn worktree_picker_items(worktrees: &[WorktreeInfo]) -> Vec<String> {
+    use console::{Alignment, measure_text_width, pad_str};
+
+    fn branch(wt: &WorktreeInfo) -> &str {
+        wt.branch.as_deref().unwrap_or("(detached)")
+    }
+
+    let (name_width, branch_width) = worktrees.iter().fold((18, 28), |(name, label), wt| {
+        (
+            name.max(measure_text_width(&wt.name)),
+            label.max(measure_text_width(branch(wt))),
+        )
+    });
+    worktrees
+        .iter()
+        .map(|wt| {
+            format!(
+                "{} {} {} {}",
+                if wt.is_current { "*" } else { " " },
+                pad_str(&wt.name, name_width, Alignment::Left, None),
+                pad_str(branch(wt), branch_width, Alignment::Left, None),
+                wt.path.display()
+            )
+        })
+        .collect()
 }
 
 pub fn find_worktree(repo: &GitRepo, name: &str) -> Result<Option<WorktreeInfo>> {
@@ -1527,6 +1541,29 @@ mod tests {
             ahead: None,
             behind: None,
         }
+    }
+
+    #[test]
+    fn worktree_picker_aligns_long_and_wide_columns() {
+        let mut current = sample_worktree_details().info;
+        current.name = "really-long-feature-3".into();
+        current.is_current = true;
+        let mut wide = sample_worktree_details().info;
+        wide.name = "開発".into();
+        wide.branch = Some("team/長い-branch-name-beyond-28-columns".into());
+        let mut detached = sample_worktree_details().info;
+        detached.branch = None;
+
+        let rows = super::worktree_picker_items(&[current, wide, detached]);
+        assert!(rows[0].starts_with("* really-long-feature-3 feature-a"));
+        let column =
+            |row: &str, value: &str| console::measure_text_width(row.split_once(value).unwrap().0);
+        let branch = column(&rows[0], "feature-a");
+        assert_eq!(column(&rows[1], "team/"), branch);
+        assert_eq!(column(&rows[2], "(detached)"), branch);
+        let path = column(&rows[0], "/tmp/lane-a");
+        assert_eq!(column(&rows[1], "/tmp/lane-a"), path);
+        assert_eq!(column(&rows[2], "/tmp/lane-a"), path);
     }
 
     #[test]
