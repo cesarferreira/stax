@@ -241,30 +241,7 @@ impl RepositorySession {
                 branch: None,
                 message: format!("Fetching {remote_name}"),
             }));
-            let fetched = repo.fetch_remote(&remote_name).map_err(|error| {
-                submit_source_error(
-                    &request,
-                    OperationErrorKind::Network,
-                    "Could not fetch the submit remote; retry with `--no-fetch` to use existing remote-tracking refs",
-                    "Check the remote, or retry with `--no-fetch` to use existing remote-tracking refs",
-                    error,
-                    OperationSideEffects::None,
-                    None,
-                )
-            })?;
-            if !fetched {
-                return Err(submit_error(
-                    &request,
-                    OperationErrorKind::Network,
-                    format!(
-                        "git fetch {remote_name} failed; retry with `--no-fetch` to use existing remote-tracking refs"
-                    ),
-                    "Check the remote, or retry with `--no-fetch` to use existing remote-tracking refs",
-                    format!("git fetch {remote_name} returned a non-zero status"),
-                    OperationSideEffects::None,
-                    None,
-                ));
-            }
+            refresh_submit_refs(&request, &repo, &stack, &branches, &remote_name)?;
         } else if !options.fetch {
             reporter.report(OperationEvent::Progress(OperationProgress {
                 stage: OperationStage::Preparing,
@@ -823,34 +800,10 @@ fn execute_submit_stack(
     );
     let remote_name = remote.name.clone();
 
-    if options.fetch && !options.prefetched {
-        let fetched = repo.fetch_remote(&remote_name).map_err(|error| {
-            submit_source_error(
-                request,
-                OperationErrorKind::Network,
-                "Could not fetch the submit remote; retry with `--no-fetch` to use existing remote-tracking refs",
-                "Check the remote, or retry with `--no-fetch` to use existing remote-tracking refs",
-                error,
-                OperationSideEffects::None,
-                None,
-            )
-        })?;
-        if !fetched {
-            return Err(submit_error(
-                request,
-                OperationErrorKind::Network,
-                format!(
-                    "git fetch {remote_name} failed; retry with `--no-fetch` to use existing remote-tracking refs"
-                ),
-                "Check the remote, or retry with `--no-fetch` to use existing remote-tracking refs",
-                format!("git fetch {remote_name} returned a non-zero status"),
-                OperationSideEffects::None,
-                None,
-            ));
-        }
-    }
-
     let branches = branches_for_submit_scope(&stack, &current_branch, options.scope);
+    if options.fetch && !options.prefetched {
+        refresh_submit_refs(request, &repo, &stack, &branches, &remote_name)?;
+    }
     let plans = plans_for_branches(
         &repo,
         &stack,
@@ -1087,6 +1040,35 @@ pub(crate) fn branches_for_submit_scope(
     let mut seen = HashSet::new();
     branches.retain(|branch| branch != &stack.trunk && seen.insert(branch.clone()));
     branches
+}
+
+fn refresh_submit_refs(
+    request: &OperationRequest,
+    repo: &crate::git::GitRepo,
+    stack: &Stack,
+    branches: &[String],
+    remote: &str,
+) -> Result<(), OperationError> {
+    let mut refs = vec![stack.trunk.clone()];
+    for branch in branches {
+        refs.push(branch.clone());
+        if let Some(parent) = stack.branches.get(branch).and_then(|b| b.parent.as_ref()) {
+            refs.push(parent.clone());
+        }
+    }
+    refs.sort();
+    refs.dedup();
+    crate::remote::fetch_submit_refs(repo, remote, &refs).map_err(|error| {
+        submit_source_error(
+            request,
+            OperationErrorKind::Network,
+            format!("git fetch {remote} failed; retry with `--no-fetch` to use existing remote-tracking refs"),
+            "Check the remote, or retry with `--no-fetch` to use existing remote-tracking refs",
+            error,
+            OperationSideEffects::None,
+            None,
+        )
+    })
 }
 
 fn plans_for_branches(

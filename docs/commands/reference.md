@@ -330,6 +330,7 @@ If the stash cannot apply cleanly while committing below, Stax restores the orig
 
 - `--dry-run` / `--plan` prints a read-only plan without fetching, pushing, editing metadata, or calling forge mutation APIs; add `--json` for the versioned machine-readable schema (currently version 2; action strings are extensible)
 - Plans query live remote head IDs with `git ls-remote` without updating local tracking refs; `--no-fetch` deliberately plans from cached tracking refs instead
+- Push-only stack submission (`st ss --no-pr`) normally checks trunk, submitted branches and parents and fetches only changed tips. It does not refresh unrelated branches or tags. Custom fetch mappings, pruning or tag policies can require a full fetch.
 - A stale branch, and each submitted descendant that must follow its temporary publish head, reports `evaluate_after_temporary_restack` because the final push decision depends on the rewritten commit ID
 - With `--no-restack`, human and JSON plans use `local_branch` as the publish source and report the concrete local-head push action (`none`, `create`, or `update`) while preserving `needs_restack`
 - Stack-link plans report `update_unless_native_link_succeeds` when native-stack success would suppress Stax-managed links

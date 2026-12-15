@@ -337,7 +337,17 @@ pub fn ls_remote_heads(workdir: &Path, remote: &str) -> Result<HashSet<String>> 
 
 /// Remote branch names and object IDs from `git ls-remote --heads` (no object transfer).
 pub fn ls_remote_head_oids(workdir: &Path, remote: &str) -> Result<HashMap<String, String>> {
-    let output = crate::git::command::output(workdir, &["ls-remote", "--heads", remote])
+    ls_remote_selected_heads(workdir, remote, &[])
+}
+
+fn ls_remote_selected_heads(
+    workdir: &Path,
+    remote: &str,
+    refs: &[String],
+) -> Result<HashMap<String, String>> {
+    let mut args = vec!["ls-remote", "--heads", remote];
+    args.extend(refs.iter().map(String::as_str));
+    let output = crate::git::command::output(workdir, &args)
         .with_context(|| format!("Failed to run git ls-remote --heads {}", remote))?;
 
     if !output.status.success() {
@@ -363,6 +373,52 @@ pub fn ls_remote_head_oids(workdir: &Path, remote: &str) -> Result<HashMap<Strin
         }
     }
     Ok(heads)
+}
+
+/// Refresh only submit inputs. Preserve Git's configured behavior for custom
+/// mappings, pruning, mirrors and tag policies. Never turn a failed probe into
+/// permission to push using stale leases.
+pub(crate) fn fetch_submit_refs(repo: &GitRepo, remote: &str, names: &[String]) -> Result<()> {
+    let git = repo.inner();
+    let cfg = git.config()?;
+    let standard = format!("+refs/heads/*:refs/remotes/{remote}/*");
+    let default_mapping = git
+        .find_remote(remote)
+        .and_then(|r| r.fetch_refspecs())
+        .is_ok_and(|specs| {
+            specs.len() == 1 && specs.get(0).ok().flatten() == Some(standard.as_str())
+        });
+    let custom = ["prune", "pruneTags", "mirror", "tagOpt"]
+        .iter()
+        .any(|key| cfg.get_entry(&format!("remote.{remote}.{key}")).is_ok())
+        || cfg.get_bool("fetch.prune").unwrap_or(false)
+        || cfg.get_bool("fetch.pruneTags").unwrap_or(false);
+    let full = || -> Result<()> {
+        anyhow::ensure!(repo.fetch_remote(remote)?, "git fetch {remote} failed");
+        Ok(())
+    };
+    if !default_mapping || custom || names.is_empty() || names.len() > 256 {
+        return full();
+    }
+    let refs: Vec<_> = names
+        .iter()
+        .map(|name| format!("refs/heads/{name}"))
+        .collect();
+    let advertised = ls_remote_selected_heads(repo.workdir()?, remote, &refs)?;
+    let mut fetch = Vec::new();
+    for name in names {
+        let tracking = format!("refs/remotes/{remote}/{name}");
+        let local = git.refname_to_id(&tracking).ok();
+        match advertised.get(name) {
+            Some(oid)
+                if local
+                    .is_some_and(|id| id.to_string() == *oid && git.find_commit(id).is_ok()) => {}
+            Some(_) => fetch.push(name.clone()),
+            None if local.is_some() => return full(),
+            None => (), // Unpublished: push requires the remote ref to be absent.
+        }
+    }
+    fetch_remote_tracking_refs(repo.workdir()?, remote, &fetch)
 }
 
 /// Update only `refs/remotes/<remote>/<branch>` for the given branches, using explicit refspecs so
