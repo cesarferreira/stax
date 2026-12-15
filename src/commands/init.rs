@@ -12,16 +12,20 @@ pub fn ensure_initialized() -> Result<bool> {
         Err(_) => return Ok(false), // Not in a git repo, skip init
     };
 
+    ensure_initialized_in(&repo)
+}
+
+pub(crate) fn ensure_initialized_in(repo: &GitRepo) -> Result<bool> {
     if repo.is_initialized() {
         return Ok(true);
     }
 
     // If not interactive (e.g., in tests or scripts), auto-init silently
     if !std::io::stdin().is_terminal() {
-        return auto_init(&repo);
+        return auto_init(repo);
     }
 
-    run_interactive(&repo, false)?;
+    run_interactive(repo, false)?;
     Ok(true)
 }
 

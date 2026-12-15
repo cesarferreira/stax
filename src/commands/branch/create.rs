@@ -469,11 +469,15 @@ pub fn run(
     }
 
     let workdir = repo.workdir()?;
-    let has_staged_changes = !staging::is_staging_area_empty(workdir)?;
-    let has_uncommitted_changes = staging::has_uncommitted_changes(workdir);
     let non_interactive =
         yes || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal();
     let can_prompt_for_staging = !non_interactive;
+    let needs_ai_staging = ai && message.is_none() && !all;
+    let has_staged_changes = needs_ai_staging && !staging::is_staging_area_empty(workdir)?;
+    let has_uncommitted_changes = needs_ai_staging
+        && !has_staged_changes
+        && can_prompt_for_staging
+        && staging::has_uncommitted_changes(workdir);
     let ai_targets = resolve_ai_create_targets(
         ai,
         name.as_deref(),
@@ -581,9 +585,11 @@ pub fn run(
     //                     create an empty branch instead of committing.
     let (needs_stage_all, skip_commit) = if stage_mode == StageMode::ExistingOnly {
         let workdir = repo.workdir()?;
-        if staging::is_staging_area_empty(workdir)? && staging::has_uncommitted_changes(workdir) {
+        if staging::is_staging_area_empty(workdir)?
+            && let change_count @ 1.. = staging::count_uncommitted_changes(workdir)?
+        {
             match staging::prompt_action(
-                workdir,
+                change_count,
                 ContinueLabel::EmptyBranch,
                 "Stage files with `git add` first, or use `stax create -a -m \"message\"`.",
             )? {
@@ -679,7 +685,7 @@ pub fn run(
         &branch_name,
         insert,
         below_current_meta.as_ref(),
-        !staging::is_staging_area_empty(workdir)?,
+        below_current_meta.is_some() && !staging::is_staging_area_empty(workdir)?,
         &mut tx,
     ) {
         record_create_after(&mut tx, workdir, &branch_name, below_current);
@@ -1823,10 +1829,9 @@ fn run_wizard(workdir: &Path, parent_branch: &str) -> Result<(String, Option<Str
         bail!("Branch name cannot be empty");
     }
 
-    let has_changes = staging::has_uncommitted_changes(workdir);
-    let change_count = staging::count_uncommitted_changes(workdir);
+    let change_count = staging::count_uncommitted_changes(workdir)?;
 
-    if !has_changes {
+    if change_count == 0 {
         println!();
         return Ok((name, None, StageMode::None));
     }

@@ -28,7 +28,15 @@ pub fn run(
     let workdir = repo.workdir()?;
     let current = repo.current_branch()?;
 
-    if !repo.is_dirty()? {
+    // Staged changes alone are sufficient to commit. Avoid walking the
+    // working tree unless --all or the unstaged picker actually needs it.
+    let staged = !all && !staging::is_staging_area_empty(workdir)?;
+    let changes = if staged {
+        None
+    } else {
+        Some(staging::count_uncommitted_changes(workdir)?)
+    };
+    if changes == Some(0) {
         if !quiet {
             println!("{}", "No changes to amend.".dimmed());
         }
@@ -43,9 +51,9 @@ pub fn run(
 
     if all {
         staging::stage_all(workdir)?;
-    } else if staging::is_staging_area_empty(workdir)? {
+    } else if let Some(changes) = changes {
         match staging::prompt_action(
-            workdir,
+            changes,
             ContinueLabel::AmendMessageOnly,
             "Stage files with `git add` first, or use `stax modify -a`.",
         )? {

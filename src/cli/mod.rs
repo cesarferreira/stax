@@ -324,18 +324,21 @@ pub fn run() -> Result<()> {
     }
 
     let preflight = std::time::Instant::now();
+    let preflight_repo = GitRepo::open().ok();
     // JSON checkout must skip interactive repository setup.
-    if !matches!(
-        &command,
-        Commands::Checkout(CheckoutArgs { json: true, .. })
-            | Commands::Branch(BranchCommands::Checkout(CheckoutArgs { json: true, .. }))
-    ) {
-        commands::init::ensure_initialized()?;
+    if let Some(repo) = &preflight_repo
+        && !matches!(
+            &command,
+            Commands::Checkout(CheckoutArgs { json: true, .. })
+                | Commands::Branch(BranchCommands::Checkout(CheckoutArgs { json: true, .. }))
+        )
+    {
+        commands::init::ensure_initialized_in(repo)?;
     }
 
     // Block commands that do not explicitly support running during an active rebase.
     if !command.allows_during_rebase()
-        && let Ok(repo) = GitRepo::open()
+        && let Some(repo) = &preflight_repo
         && repo.rebase_in_progress().unwrap_or(false)
     {
         anyhow::bail!(
@@ -344,6 +347,7 @@ pub fn run() -> Result<()> {
         );
     }
 
+    drop(preflight_repo);
     crate::git::command::trace_phase("repository-preflight", preflight.elapsed());
     let result = match command {
         Commands::Completions { .. } => unreachable!("handled before repository initialization"),
