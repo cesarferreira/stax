@@ -4543,6 +4543,7 @@ fn find_partially_merged_notes(
     evidence: &mut PatchEvidence,
 ) -> Result<Vec<PartiallyMergedNote>> {
     let mut notes = Vec::new();
+    let (mut base_hits, mut base_lookups) = (0, 0);
     let trunk = stack.trunk.clone();
     let remote_trunk = format!("{remote_name}/{trunk}");
     let has_remote_trunk = std::cell::LazyCell::new(|| git_ref_exists(workdir, &remote_trunk));
@@ -4583,8 +4584,12 @@ fn find_partially_merged_notes(
                 continue;
             };
             // Reuse the earlier graph walk only while both immutable endpoints match.
+            base_lookups += 1;
             let merge_base = match evidence.bases.get(&(trunk_tip.clone(), tip.clone())) {
-                Some(base) => base.clone(),
+                Some(base) => {
+                    base_hits += 1;
+                    base.clone()
+                }
                 None => match repo.merge_base_refs(&trunk_tip, &tip) {
                     Ok(base) => base,
                     Err(_) => continue,
@@ -4634,6 +4639,7 @@ fn find_partially_merged_notes(
         });
     }
 
+    crate::git::command::trace_cache("merge-base", base_hits, base_lookups);
     Ok(notes)
 }
 
