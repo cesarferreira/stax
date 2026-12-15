@@ -412,10 +412,7 @@ pub(crate) fn fetch_submit_refs(repo: &GitRepo, remote: &str, names: &[String]) 
         match advertised.get(name) {
             Some(oid)
                 if local
-                    .is_some_and(|id| id.to_string() == *oid && git.find_commit(id).is_ok()) =>
-            {
-                ()
-            }
+                    .is_some_and(|id| id.to_string() == *oid && git.find_commit(id).is_ok()) => {}
             Some(_) => fetch.push(name.clone()),
             None if local.is_some() => return full(),
             None => (), // Unpublished: push requires the remote ref to be absent.
