@@ -165,7 +165,7 @@ fn create_empty_branch_inner(
 }
 
 // Git avoids rewriting the index for an implicit start point. Never use
-// this path for another parent, a conflicted index or custom tracking rules.
+// this path for another parent, stale metadata, a conflicted index or custom tracking rules.
 fn can_create_at_head(repo: &GitRepo, parent: &str, branch: &str) -> bool {
     let git = repo.inner();
     git.state() == git2::RepositoryState::Clean
@@ -177,7 +177,8 @@ fn can_create_at_head(repo: &GitRepo, parent: &str, branch: &str) -> bool {
         && git
             .config()
             .is_ok_and(|cfg| cfg.get_entry("branch.autoSetupMerge").is_err())
-        && git.index().is_ok_and(|index| !index.has_conflicts())
+        // Git can check for conflicts without decoding a large index into libgit2.
+        && git.workdir().is_some_and(|cwd| command::output(cwd, &["ls-files", "--unmerged"]).is_ok_and(|out|out.status.success() && out.stdout.is_empty()))
 }
 
 fn create_at_head(
