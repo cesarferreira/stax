@@ -369,6 +369,54 @@ fn create_without_message_unaffected_by_hook() {
 }
 
 #[test]
+fn empty_create_keeps_staging_and_avoids_worktree_scans() {
+    let repo = TestRepo::new();
+    repo.create_file("change.txt", "staged");
+    repo.git(&["add", "change.txt"]).assert_success();
+    repo.create_file("change.txt", "working copy");
+    let result = repo.run_stax(&["--trace", "create", "new-tip"]);
+    result.assert_success();
+    let trace = TestRepo::stderr(&result);
+    assert!(trace.contains("git checkout -b"), "{trace}");
+    assert!(
+        !trace.contains("git status") && !trace.contains("git diff --cached"),
+        "{trace}"
+    );
+    assert_eq!(
+        TestRepo::stdout(&repo.git(&["show", ":change.txt"])),
+        "staged"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("change.txt")).unwrap(),
+        "working copy"
+    );
+    assert_eq!(repo.get_commit_sha("main"), repo.get_commit_sha("HEAD"));
+    assert_eq!(repo.get_current_parent().as_deref(), Some("main"));
+}
+
+#[test]
+#[cfg(unix)]
+fn post_checkout_can_read_new_metadata_and_failure_keeps_the_checked_out_branch() {
+    let repo = TestRepo::new();
+    repo.set_trunk("main");
+    let hook = repo.path().join(".git/hooks/post-checkout");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, r#"#!/bin/sh
+git show-ref --verify --quiet "refs/branch-metadata/$(git branch --show-current)" && touch .git/saw-metadata
+exit 1
+"#).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let err = RepositorySession::open(repo.path())
+        .unwrap()
+        .create_empty_branch("child", "main", &mut NoopOperationReporter)
+        .unwrap_err();
+    assert_eq!(err.side_effects, OperationSideEffects::RepositoryChanged);
+    assert!(repo.path().join(".git/saw-metadata").is_file());
+    assert_eq!(repo.current_branch(), "child");
+    assert_eq!(repo.get_current_parent().as_deref(), Some("main"));
+}
+
+#[test]
 fn create_rolls_back_its_new_ref_when_metadata_write_fails() {
     let repo = TestRepo::new();
     repo.set_trunk("main");

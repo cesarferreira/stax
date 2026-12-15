@@ -31,7 +31,6 @@ use crate::git::GitRepo;
 use crate::ops::receipt::OpKind;
 use crate::ops::tx::Transaction;
 use crate::progress::LiveTimer;
-use crate::remote;
 use anyhow::{Context, Result, anyhow, bail};
 use colored::Colorize;
 use console::Term;
@@ -1710,12 +1709,7 @@ fn apply_below_reparenting(
 }
 
 fn print_remote_parent_warning(repo: &GitRepo, config: &Config, parent_branch: &str) {
-    let Ok(workdir) = repo.workdir() else {
-        return;
-    };
-    if let Ok(remote_branches) = remote::get_remote_branches(workdir, config.remote_name())
-        && !remote_branches.contains(&parent_branch.to_string())
-    {
+    if !repo.has_remote_named(config.remote_name(), parent_branch) {
         println!(
             "{}",
             format!(

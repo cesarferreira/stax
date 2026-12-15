@@ -93,6 +93,41 @@ fn write_blob(workdir: &Path, contents: &str) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim().to_string())
 }
 
+/// Reserve metadata without overwriting another writer. Verify both ends
+/// before the implicit-HEAD checkout; rollback only our own reservation.
+pub(crate) fn reserve_metadata(
+    workdir: &Path,
+    branch: &str,
+    parent_oid: &str,
+    json: &str,
+) -> Result<String> {
+    let hash = write_blob(workdir, json)?;
+    let input = format!(
+        "verify HEAD {parent_oid}\nverify refs/heads/{branch}\ncreate {} {hash}\n",
+        metadata_refname(branch)
+    );
+    update_metadata_transaction(workdir, &input)?;
+    Ok(hash)
+}
+
+pub(crate) fn release_metadata(workdir: &Path, branch: &str, hash: &str) -> Result<()> {
+    let input = format!(
+        "verify refs/heads/{branch}\ndelete {} {hash}\n",
+        metadata_refname(branch)
+    );
+    update_metadata_transaction(workdir, &input)
+}
+
+fn update_metadata_transaction(workdir: &Path, input: &str) -> Result<()> {
+    let output = command::output_with_input(workdir, &["update-ref", "--stdin"], input.as_bytes())?;
+    anyhow::ensure!(
+        output.status.success(),
+        "Metadata transaction failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
 /// Write metadata JSON for a branch to git refs
 pub fn write_metadata(repo: &Repository, branch: &str, json: &str) -> Result<()> {
     let workdir = repo
