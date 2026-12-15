@@ -330,6 +330,7 @@ fn sync_plan_shares_patch_scans_and_preserves_partial_merge_notes() {
     );
     assert!(!trace.contains("git diff --quiet"), "{trace}");
     let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(trace.contains("cache merge-base: 1/1 hits"), "{trace}");
     let notes = plan["partially_merged"].as_array().unwrap();
     assert_eq!(notes.len(), 1, "{plan}");
     assert_eq!(notes[0]["name"], branches[1]);
