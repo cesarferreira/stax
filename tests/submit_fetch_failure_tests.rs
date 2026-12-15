@@ -7,7 +7,73 @@
 
 use crate::common;
 
-use common::TestRepo;
+use common::{OutputAssertions, TestRepo};
+
+#[test]
+fn submit_refreshes_only_selected_refs_and_pins_the_remote_lease() {
+    let repo = TestRepo::new_with_remote();
+    repo.configure_github_like_submit_remote();
+    let branch = repo.create_stack(&["targeted"]).remove(0);
+    let base = repo.get_commit_sha("main");
+    let remote = repo.remote_path().unwrap();
+    for name in [&branch[..], "unrelated"] {
+        repo.git_in(
+            &remote,
+            &["update-ref", &format!("refs/heads/{name}"), &base],
+        )
+        .assert_success();
+    }
+    let out = repo.run_stax(&["--trace", "ss", "--no-pr", "--yes"]);
+    out.assert_success();
+    let trace = TestRepo::stderr(&out);
+    assert!(
+        trace.contains(&format!(
+            "git fetch --no-tags origin +refs/heads/{branch}:refs/remotes/origin/{branch}"
+        )),
+        "{trace}"
+    );
+    assert!(
+        trace.contains(&format!("--force-with-lease=refs/heads/{branch}:{base}")),
+        "{trace}"
+    );
+    assert!(
+        !repo
+            .git(&[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/remotes/origin/unrelated"
+            ])
+            .status
+            .success()
+    );
+    let remote_tip = repo.git_in(&remote, &["rev-parse", &branch]);
+    assert_eq!(
+        TestRepo::stdout(&remote_tip).trim(),
+        repo.get_commit_sha(&branch)
+    );
+}
+
+#[test]
+fn custom_fetch_mapping_keeps_configured_fetch_behavior() {
+    let repo = TestRepo::new_with_remote();
+    repo.configure_github_like_submit_remote();
+    repo.create_stack(&["custom-fetch"]);
+    repo.git(&[
+        "config",
+        "--add",
+        "remote.origin.fetch",
+        "+refs/tags/*:refs/tags/*",
+    ])
+    .assert_success();
+    let out = repo.run_stax(&["--trace", "ss", "--no-pr", "--yes"]);
+    out.assert_success();
+    assert!(
+        TestRepo::stderr(&out)
+            .lines()
+            .any(|line| line.ends_with("git fetch origin"))
+    );
+}
 
 /// Point `origin` at a parseable-but-unreachable URL so that:
 ///   1. `RemoteInfo::from_repo` happily parses it (https://host/owner/repo).
