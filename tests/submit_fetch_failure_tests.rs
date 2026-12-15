@@ -55,6 +55,40 @@ fn submit_refreshes_only_selected_refs_and_pins_the_remote_lease() {
 }
 
 #[test]
+fn submit_keeps_verified_tracking_lease_and_falls_back_for_deleted_heads() {
+    let repo = TestRepo::new_with_remote();
+    repo.configure_github_like_submit_remote();
+    let branch = repo.create_stack(&["leased"]).remove(0);
+    let submit = || repo.run_stax(&["--trace", "ss", "--no-pr", "--yes"]);
+    submit().assert_success();
+    let published = repo.get_commit_sha(&branch);
+    repo.create_file("later", "local change");
+    repo.commit("Advance locally");
+    let second = submit();
+    second.assert_success();
+    let trace = TestRepo::stderr(&second);
+    assert!(!trace.contains(": git fetch "), "{trace}");
+    assert!(
+        trace.contains(&format!(
+            "--force-with-lease=refs/heads/{branch}:{published}"
+        )),
+        "{trace}"
+    );
+    repo.git_in(
+        &repo.remote_path().unwrap(),
+        &["update-ref", "-d", &format!("refs/heads/{branch}")],
+    )
+    .assert_success();
+    let third = submit();
+    third.assert_success();
+    assert!(
+        TestRepo::stderr(&third)
+            .lines()
+            .any(|line| line.ends_with("git fetch origin"))
+    );
+}
+
+#[test]
 fn custom_fetch_mapping_keeps_configured_fetch_behavior() {
     let repo = TestRepo::new_with_remote();
     repo.configure_github_like_submit_remote();
