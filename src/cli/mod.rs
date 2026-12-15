@@ -323,6 +323,7 @@ pub fn run() -> Result<()> {
         _ => {}
     }
 
+    let preflight = std::time::Instant::now();
     // JSON checkout must skip interactive repository setup.
     if !matches!(
         &command,
@@ -343,6 +344,7 @@ pub fn run() -> Result<()> {
         );
     }
 
+    crate::git::command::trace_phase("repository-preflight", preflight.elapsed());
     let result = match command {
         Commands::Completions { .. } => unreachable!("handled before repository initialization"),
         Commands::Web(_) => unreachable!("handled before repository initialization"),

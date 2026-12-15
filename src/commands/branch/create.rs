@@ -1345,11 +1345,7 @@ fn run_git_commit(
     }
     args.extend(["-m", message]);
 
-    let status = Command::new("git")
-        .args(args)
-        .current_dir(workdir)
-        .status()
-        .context("Failed to run git commit")?;
+    let status = crate::git::command::status(workdir, &args).context("Failed to run git commit")?;
     let interrupted = guard.interrupted();
 
     Ok(GitCommitResult {

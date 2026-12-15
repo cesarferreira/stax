@@ -2,6 +2,25 @@
 
 Absolute times vary by repo and machine. These `hyperfine` samples were captured in this repo.
 
+## Monorepo workflow
+
+Build a release binary, then run the standalone Python 3.9+ benchmark with its absolute path:
+
+```bash
+cargo build --release --bin stax
+python3 scripts/benchmark-monorepo.py --bin "${CARGO_TARGET_DIR:-target}/release/stax" \
+  --files 150000 --refs 45000 --depth 100 --stack 5 --worktrees 2 --runs 5
+```
+
+The fixture uses a temporary directory and a file-only remote, not your checkout or a forge.
+Each additional worktree checks out another copy of the files. Start with the smaller defaults
+if space is limited. The first round warms the fixture; later rounds report median wall time
+and traced Git call counts. Only status caches are cleared for the cold status sample.
+Submit pushes locally without PR creation. Sync uses an up-to-date trunk. The synthetic
+refs share a tip, so this measures ref volume, not a production object graph.
+
+## Status scaling
+
 For repeatable scaling measurements, build 10/100/500-branch fixtures and
 benchmark `status --json` with cold caches, warm caches, and one changed tip:
 

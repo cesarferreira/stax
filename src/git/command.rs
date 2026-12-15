@@ -96,6 +96,12 @@ pub(crate) fn status(cwd: &Path, args: &[&str]) -> std::io::Result<ExitStatus> {
     })
 }
 
+pub(crate) fn trace_cache(name: &str, hits: usize, total: usize) {
+    if TRACE_ENABLED.load(Ordering::Acquire) {
+        eprintln!("[trace] cache {name}: {hits}/{total} hits");
+    }
+}
+
 pub(crate) fn trace_phase(label: &str, elapsed: Duration) {
     if TRACE_ENABLED.load(Ordering::Acquire) {
         eprintln!(
@@ -116,9 +122,20 @@ fn timed<T>(
         let elapsed = started_at.elapsed();
         let number = COMMAND_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
         TOTAL_MICROS.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+        // Never log commit messages, including multiline or repeated -m values.
         let command = args
             .iter()
-            .map(|arg| redact_arg(arg))
+            .enumerate()
+            .map(|(i, arg)| {
+                if args.first() == Some(&"commit")
+                    && i > 0
+                    && matches!(args[i - 1], "-m" | "--message")
+                {
+                    "<redacted>"
+                } else {
+                    redact_arg(arg)
+                }
+            })
             .collect::<Vec<_>>()
             .join(" ");
         eprintln!(

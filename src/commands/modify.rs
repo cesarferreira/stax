@@ -2,9 +2,9 @@ use crate::commands::staging::{self, ContinueLabel, StagingAction};
 use crate::config::Config;
 use crate::engine::BranchMetadata;
 use crate::git::GitRepo;
+use crate::git::command;
 use anyhow::{Context, Result};
 use colored::Colorize;
-use std::process::Command;
 
 enum ModifyTarget {
     Amend,
@@ -93,11 +93,8 @@ pub fn run(
                 amend_args.push("--no-edit");
             }
 
-            let amend_status = Command::new("git")
-                .args(&amend_args)
-                .current_dir(workdir)
-                .status()
-                .context("Failed to amend commit")?;
+            let amend_status =
+                command::status(workdir, &amend_args).context("Failed to amend commit")?;
 
             if !amend_status.success() {
                 anyhow::bail!("Failed to amend commit");
@@ -147,11 +144,8 @@ pub fn run(
                 commit_args.push("--no-verify");
             }
 
-            let commit_status = Command::new("git")
-                .args(&commit_args)
-                .current_dir(workdir)
-                .status()
-                .context("Failed to create commit")?;
+            let commit_status =
+                command::status(workdir, &commit_args).context("Failed to create commit")?;
 
             if !commit_status.success() {
                 anyhow::bail!("Failed to create commit");

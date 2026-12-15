@@ -1107,11 +1107,13 @@ impl GitRepo {
         let raw_parents = std::cell::LazyCell::new(|| self.raw_history_is_visible());
         // Collect indices that need computation (cache misses).
         let mut cache_dirty = false;
+        let mut hits = 0;
         let mut misses: Vec<(usize, String, String)> = Vec::new();
         for (i, ((base, head), sha_pair)) in pairs.iter().zip(shas.iter()).enumerate() {
             if let Some((base_sha, head_sha)) = sha_pair
                 && let Some(cached) = cache.get(base_sha, head_sha)
             {
+                hits += 1;
                 results[i] = Some(cached);
                 continue;
             }
@@ -1127,6 +1129,7 @@ impl GitRepo {
             misses.push((i, base.clone(), head.clone()));
         }
 
+        command::trace_cache("ahead-behind", hits, pairs.len());
         if !misses.is_empty() {
             // Compute cache misses with a shared concurrency cap.
             let computed: Vec<Result<(usize, usize)>> =

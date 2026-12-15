@@ -619,11 +619,7 @@ pub(crate) fn push_branches(
         .collect::<Vec<_>>();
     args.extend(refspecs.iter().map(String::as_str));
 
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(workdir)
-        .output()
-        .context("Failed to push branches")?;
+    let output = crate::git::command::output(workdir, &args).context("Failed to push branches")?;
 
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
