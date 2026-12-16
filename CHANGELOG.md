@@ -2,6 +2,41 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.125.0] - 2026-12-16
+
+### 🚀 Features
+
+- Make install use the release recipe ([#1011](https://github.com/cesarferreira/stax/issues/1011))
+
+### 🐛 Bug Fixes
+
+- Anchor Cargo include patterns to the crate root ([#1009](https://github.com/cesarferreira/stax/issues/1009))
+- *(wt)* Align worktree picker columns for long names and branches ([#1016](https://github.com/cesarferreira/stax/issues/1016))
+
+### 📚 Documentation
+
+- Replace static README hero with animated k7 demo ([#1010](https://github.com/cesarferreira/stax/issues/1010))
+
+### ⚡ Performance
+
+- Speed up stack reads, navigation and branch cleanup ([#1012](https://github.com/cesarferreira/stax/issues/1012))
+- Batch stack diffs, validate metadata once and reuse patch scans ([#1013](https://github.com/cesarferreira/stax/issues/1013))
+- Speed up sync planning and sweep by sharing Git history checks ([#1015](https://github.com/cesarferreira/stax/issues/1015))
+- Trace Git staging and submit costs and add a monorepo benchmark ([#1017](https://github.com/cesarferreira/stax/issues/1017))
+- Fetch only changed submit refs for standard remotes
+- Skip redundant index and worktree scans during create and amend
+- Use native Git checkout for same-tip branch creation
+- Avoid loading the full index into libgit2 for conflict checks
+- Stop sync tree scans at the first blob difference and overlap read-only probes
+
+### 🎨 Styling
+
+- Simplify the up-to-date ref match arm
+
+### 🧪 Testing
+
+- Cover unchanged and deleted submit heads
+- Report and verify merge-base reuse during sync planning
 ## [0.124.0] - 2026-12-10
 
 ### 🚀 Features
@@ -20,6 +55,10 @@ All notable changes to this project will be documented in this file.
 - Show a clickable PR link in the TUI summary pane ([#1005](https://github.com/cesarferreira/stax/issues/1005))
 - Updated cargo lock
 - Show progress during slow sync working-tree checks ([#1008](https://github.com/cesarferreira/stax/issues/1008))
+
+### ⚙️ Miscellaneous Tasks
+
+- Release
 ## [0.123.1] - 2026-12-03
 
 ### 🐛 Bug Fixes
