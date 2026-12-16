@@ -109,6 +109,7 @@ single_stack = "on"    # "on" | "off"
 # preflight_warn = true        # print a notice when that automatic repair happens
 
 [sync]
+# fetch_tags = false # true: fetch all remote tags on every sync (same as --tags)
 # confirm_delete = true # false: `st sync` / `st get` delete merged branches without asking;
                         # without a terminal, true keeps them (use `st sync --force`)
                         # (branches checked out in a linked worktree still prompt on a terminal)

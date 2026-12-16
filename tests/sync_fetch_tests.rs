@@ -229,6 +229,18 @@ fn publish_unreachable_remote_tag(repo: &TestRepo, tag: &str) {
 }
 
 #[test]
+fn sync_fetch_tags_config_fetches_unreachable_tags() {
+    let repo = TestRepo::new_with_remote();
+    let tag = "configured-release-tag";
+    publish_unreachable_remote_tag(&repo, tag);
+    repo.create_file("stax.toml", "[sync]\nfetch_tags = true\n");
+
+    let output = repo.run_stax(&["rs", "--force"]);
+    assert!(output.status.success(), "{}", TestRepo::stderr(&output));
+    assert!(tag_exists_locally(&repo, tag));
+}
+
+#[test]
 fn sync_tags_fetches_all_remote_tags() {
     for extra_args in [&[][..], &["--no-delete"][..], &["--full"][..]] {
         let repo = TestRepo::new_with_remote();
