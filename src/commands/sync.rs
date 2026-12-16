@@ -500,6 +500,7 @@ impl SyncContext {
             }
         }
         let current_after_deletions = current.clone();
+        let tags = tags || config.sync.fetch_tags;
         let effective_quiet = quiet || json;
         let delete_confirm_strategy = if config.sync.confirm_delete || effective_quiet {
             DeleteConfirmStrategy::PerBranch

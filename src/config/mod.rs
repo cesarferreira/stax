@@ -114,6 +114,9 @@ impl Default for RestackConfig {
 /// User-configurable sync behaviour.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncConfig {
+    /// Fetch all remote tags as if `st sync --tags` was passed.
+    #[serde(default)]
+    pub fetch_tags: bool,
     /// Ask before deleting merged or upstream-gone branches during an
     /// interactive sync (default: true). Branches checked out in a linked
     /// worktree still prompt.
@@ -132,6 +135,7 @@ fn default_ci_history_interval_days() -> u64 {
 impl Default for SyncConfig {
     fn default() -> Self {
         Self {
+            fetch_tags: false,
             confirm_delete: true,
             ci_history_interval_days: default_ci_history_interval_days(),
         }

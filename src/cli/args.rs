@@ -527,7 +527,7 @@ pub(crate) enum Commands {
         /// Fetch all remote branches and tags with `--prune` (slower; default is trunk-only fetch + ls-remote)
         #[arg(long)]
         full: bool,
-        /// Fetch every remote tag, including tags no fetched branch reaches (default trunk-only fetch passes --no-tags)
+        /// Fetch every remote tag, including tags no fetched branch reaches (enable by default with sync.fetch_tags = true)
         #[arg(long)]
         tags: bool,
         /// Don't delete merged branches
