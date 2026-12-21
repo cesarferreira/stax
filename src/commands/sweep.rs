@@ -1,4 +1,4 @@
-use crate::commands::sync::patch_stack_pr_states_in_memory;
+use crate::commands::sync::{patch_stack_pr_states_in_memory, unpublished_commit_count};
 use crate::config::Config;
 use crate::engine::branch_detect::{
     MergeType, MergedBranchInfo, StaleBranchInfo, find_merged_branches_all, find_stale_branches,
@@ -78,7 +78,11 @@ pub fn run(
                 || remote_heads
                     .as_ref()
                     .is_some_and(|heads| !heads.contains(branch)));
-        if pr_is_merged || pr_upstream_deleted {
+        // A merged PR (or a deleted remote head) does not cover commits added
+        // locally after the last push; same guard as `stax sync`.
+        if (pr_is_merged || pr_upstream_deleted)
+            && unpublished_commit_count(&workdir, remote_name, &trunk, branch) == 0
+        {
             merged_infos.push(MergedBranchInfo {
                 branch: branch.clone(),
                 merge_type: MergeType::Ancestor,

@@ -4105,7 +4105,12 @@ fn last_remote_tip_ref(branch: &str) -> String {
 // tracking ref nor the saved tip exists, e.g. `sync --full` / `git fetch --prune`
 // dropped the tracking ref before a sync could save it. Record the pushed tip
 // in branch metadata at submit time if that case matters.
-fn unpublished_commit_count(workdir: &Path, remote_name: &str, trunk: &str, branch: &str) -> usize {
+pub(super) fn unpublished_commit_count(
+    workdir: &Path,
+    remote_name: &str,
+    trunk: &str,
+    branch: &str,
+) -> usize {
     let tracking = format!("refs/remotes/{}/{}", remote_name, branch);
     let saved_tip = last_remote_tip_ref(branch);
     let remote_branch = if git_ref_exists(workdir, &tracking) {

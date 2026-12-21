@@ -24,6 +24,8 @@ Over time a repo accumulates branches that were merged, whose PR was closed with
 
 PR state is read live from the forge (when authenticated and reachable), not only from metadata saved at the last submit/sync, so squash-merged and closed PRs are detected even though git history cannot see them. For tracked branches with no stored PR link, sweep looks the PR up by head branch (GitHub only) and trusts a merged/closed PR only when its head commit equals the local branch tip. Offline or without auth, sweep falls back to stored metadata and git. `stax sync` / `stax sync --dry-run` use the same lookup; a real `stax sync` also saves the discovered PR link to branch metadata (undoable with `stax undo`).
 
+A merged PR (or a deleted remote head) only makes a branch `merged` when it has no local commits beyond what was last pushed, the same guard `stax sync` uses; a branch with unpublished follow-up work stays out of `merged`.
+
 Precedence when a branch matches multiple: **integrated > closed-pr > safe upstream-gone > stale > active**. A closed PR whose commits reached trunk is integrated and classified `merged`. A deleted remote head alone does not make a known closed PR merged. Ordinary upstream-gone branches with unique commits are treated as active.
 
 ## Usage

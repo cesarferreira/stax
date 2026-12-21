@@ -1123,3 +1123,40 @@ async fn unlinked_branch_with_open_pr_stays_active_and_unlinked() {
         TestRepo::stdout(&repo.git(&["cat-file", "-p", "refs/branch-metadata/unlinked-open"]));
     assert!(!meta.contains("prInfo"), "{meta}");
 }
+
+#[test]
+fn sweep_keeps_merged_pr_branch_with_commits_added_after_last_push() {
+    let repo = TestRepo::new_with_remote();
+    repo.run_stax(&["init"]).assert_success();
+    repo.run_stax(&["bc", "merged-then-extended"])
+        .assert_success();
+    repo.create_file("pushed.txt", "pushed before merge");
+    repo.commit("Pushed work");
+    repo.git(&["push", "-u", "origin", "merged-then-extended"])
+        .assert_success();
+    repo.create_file("after-merge.txt", "local work after the PR merged");
+    repo.commit("Unpublished follow-up");
+    write_branch_pr_metadata_with_state(&repo, "merged-then-extended", "main", 45, "MERGED");
+    repo.run_stax(&["t"]).assert_success();
+
+    let output = repo.run_stax(&["sweep", "--json"]);
+    output.assert_success();
+    let rows: Value = serde_json::from_slice(&output.stdout).expect("valid sweep JSON");
+    let branch = rows["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "merged-then-extended")
+        .expect("branch should be listed");
+    assert_ne!(
+        branch["status"], "merged",
+        "unpublished local commits must not be swept as merged"
+    );
+
+    repo.run_stax(&["sweep", "--delete", "--force"])
+        .assert_success();
+    assert!(
+        repo.list_branches()
+            .contains(&"merged-then-extended".to_string())
+    );
+}
