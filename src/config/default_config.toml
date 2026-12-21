@@ -57,7 +57,7 @@
 [sync]
 # fetch_tags = false # true: fetch all remote tags on every sync (same as --tags)
 # confirm_delete = true # false: `st sync` / `st get` delete merged branches without asking; without a terminal, true keeps them (use --force)
-# remove_worktrees = false # true (with confirm_delete = false): also remove a merged branch's clean linked worktree instead of asking; dirty worktrees still ask
+# remove_worktrees = false # true (with confirm_delete = false, or "delete all" in the Sync plan): also remove a merged branch's clean linked worktree instead of asking; dirty worktrees still ask
 # ci_history_interval_days = 3 # record merged-branch CI timings during sync at most once per N days (0 = every sync)
 
 [undo]

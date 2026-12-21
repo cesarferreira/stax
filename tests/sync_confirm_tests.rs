@@ -277,6 +277,71 @@ fn sync_remove_worktrees_removes_linked_worktree_without_prompt() {
     assert!(!branch_exists(&repo, &feature));
 }
 
+fn add_linked_worktree(repo: &TestRepo, feature: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let root = tempfile::tempdir().expect("create worktree root");
+    let worktree = root.path().join("feature-worktree");
+    assert!(
+        repo.git(&[
+            "worktree",
+            "add",
+            worktree.to_str().expect("utf8 worktree path"),
+            feature,
+        ])
+        .status
+        .success()
+    );
+    (root, worktree)
+}
+
+const REMOVE_WORKTREES_CONFIG: &str = "[sync]\nconfirm_delete = false\nremove_worktrees = true\n";
+
+#[test]
+fn sync_remove_worktrees_removes_clean_worktree_without_terminal() {
+    let (repo, feature) = repo_with_merged_feature("feat-remove-wt-nontty");
+    let (_root, worktree) = add_linked_worktree(&repo, &feature);
+    let home = repo.clean_home();
+    write_home_config(&home, REMOVE_WORKTREES_CONFIG);
+
+    let out = repo.run_stax_with_env(&["sync"], &[("HOME", &home)]);
+    assert!(out.status.success(), "stderr: {}", TestRepo::stderr(&out));
+    assert!(!worktree.exists(), "clean worktree should be removed");
+    assert!(!branch_exists(&repo, &feature));
+}
+
+#[test]
+fn sync_remove_worktrees_keeps_dirty_worktree_without_terminal() {
+    let (repo, feature) = repo_with_merged_feature("feat-remove-wt-dirty");
+    let (_root, worktree) = add_linked_worktree(&repo, &feature);
+    std::fs::write(worktree.join("dirty.txt"), "wip").expect("write dirty file");
+    let home = repo.clean_home();
+    write_home_config(&home, REMOVE_WORKTREES_CONFIG);
+
+    let out = repo.run_stax_with_env(&["sync"], &[("HOME", &home)]);
+    assert!(out.status.success(), "stderr: {}", TestRepo::stderr(&out));
+    assert!(worktree.join("dirty.txt").exists(), "dirty worktree kept");
+    assert!(!branch_exists(&repo, &feature));
+}
+
+#[test]
+fn sync_remove_worktrees_still_asks_for_dirty_worktree_on_terminal() {
+    let (repo, feature) = repo_with_merged_feature("feat-remove-wt-dirty-tty");
+    let (_root, worktree) = add_linked_worktree(&repo, &feature);
+    std::fs::write(worktree.join("dirty.txt"), "wip").expect("write dirty file");
+    let home = repo.clean_home();
+    write_home_config(&home, REMOVE_WORKTREES_CONFIG);
+
+    // First option: keep the worktree and delete the branch.
+    let out = run_stax_in_script_with_env(
+        &repo.path(),
+        &["sync"],
+        "wait_for_tui_text \"What should stax do?\"; printf '\\n'",
+        &[("HOME", &home)],
+    );
+    assert!(out.status.success(), "stderr: {}", TestRepo::stderr(&out));
+    assert!(worktree.join("dirty.txt").exists(), "dirty worktree kept");
+    assert!(!branch_exists(&repo, &feature));
+}
+
 #[test]
 fn sync_confirm_delete_false_keeps_quiet_mode_non_destructive() {
     let (repo, feature) = repo_with_merged_feature("feat-no-confirm-quiet");
