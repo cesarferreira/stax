@@ -3607,6 +3607,69 @@ pub(super) async fn fetch_tracked_prs(
     .await
 }
 
+/// Tracked, non-trunk branches with no stored PR number, with their local tips.
+///
+/// These are invisible to `fetch_tracked_prs`; without a head-based lookup a
+/// squash-merged or closed PR for them is never noticed (git ancestry and
+/// patch-ids cannot see squash merges, and the remote branch may be gone).
+pub(super) fn unlinked_tracked_branches(repo: &GitRepo, stack: &Stack) -> Vec<(String, String)> {
+    stack
+        .branches
+        .iter()
+        .filter(|(name, info)| *name != &stack.trunk && info.pr_number.is_none())
+        .filter_map(|(name, _)| Some((name.clone(), repo.branch_commit(name).ok()?)))
+        .collect()
+}
+
+/// Look up the PR for each unlinked branch by head name. Only a MERGED or
+/// CLOSED PR whose head commit equals the local tip is returned: a reused
+/// branch name or local commits made after the PR must not be mistaken for
+/// the finished PR.
+pub(super) async fn discover_unlinked_prs(
+    client: &ForgeClient,
+    unlinked: Vec<(String, String)>,
+) -> Vec<(String, ForgePrInfo)> {
+    stream::iter(unlinked.into_iter().map(|(name, tip)| async move {
+        let (pr, head_sha) = client.find_latest_pr_by_head(&name).await.ok()??;
+        let terminal =
+            pr.state.eq_ignore_ascii_case("merged") || pr.state.eq_ignore_ascii_case("closed");
+        (terminal && head_sha == tip).then_some((name, pr))
+    }))
+    .buffer_unordered(PR_METADATA_REFRESH_CONCURRENCY)
+    .filter_map(futures_util::future::ready)
+    .collect()
+    .await
+}
+
+/// Overlay live forge PR state onto an in-memory stack without writing metadata.
+/// Used by read-only paths (`sync --dry-run`, `sweep`), which otherwise only
+/// see the PR state stored at the last submit/sync. Silently does nothing when
+/// the forge is unreachable or unauthenticated.
+pub(super) fn patch_stack_pr_states_in_memory(stack: &mut Stack, repo: &GitRepo, config: &Config) {
+    let tracked = tracked_prs(stack);
+    let unlinked = unlinked_tracked_branches(repo, stack);
+    if tracked.is_empty() && unlinked.is_empty() {
+        return;
+    }
+    let Some((rt, client)) = init_forge_client(repo, config) else {
+        return;
+    };
+    let (mut live_prs, discovered) = rt.block_on(async {
+        tokio::join!(
+            fetch_tracked_prs(&client, tracked),
+            discover_unlinked_prs(&client, unlinked)
+        )
+    });
+    live_prs.extend(discovered);
+    for (branch_name, live_pr) in live_prs {
+        if let Some(br) = stack.branches.get_mut(&branch_name) {
+            br.pr_number = Some(live_pr.number);
+            br.pr_state = Some(live_pr.state.to_uppercase());
+            br.pr_is_draft = Some(live_pr.is_draft);
+        }
+    }
+}
+
 /// Fetch live PR state from the forge for all tracked branches and update
 /// both branch metadata and CiCache. Called before merged-branch detection
 /// during sync so that operations like `gh pr ready`, `gh pr merge`, or
@@ -3628,7 +3691,8 @@ fn refresh_pr_draft_states(
         }
     };
     let tracked_pr_branches = tracked_prs(&stack);
-    if tracked_pr_branches.is_empty() {
+    let unlinked = unlinked_tracked_branches(repo, &stack);
+    if tracked_pr_branches.is_empty() && unlinked.is_empty() {
         return Ok(None);
     }
 
@@ -3664,7 +3728,15 @@ fn refresh_pr_draft_states(
         }
     };
 
-    for (branch_name, live_pr) in rt.block_on(fetch_tracked_prs(&client, tracked_pr_branches)) {
+    let (mut live_prs, discovered) = rt.block_on(async {
+        tokio::join!(
+            fetch_tracked_prs(&client, tracked_pr_branches),
+            discover_unlinked_prs(&client, unlinked)
+        )
+    });
+    live_prs.extend(discovered);
+
+    for (branch_name, live_pr) in live_prs {
         apply_live_pr_state(
             repo,
             &stack,
@@ -3692,14 +3764,23 @@ fn apply_live_pr_state(
     // Update branch metadata with fresh state, is_draft, and base
     if let Ok(Some(mut meta)) = BranchMetadata::read(repo.inner(), branch_name) {
         let before = meta.clone();
+        // A PR found by head lookup for a branch that had no PR link: record
+        // the link, but leave parentage alone (it describes a finished PR).
+        let newly_linked = meta.pr_info.is_none();
         if let Some(ref mut pr_info) = meta.pr_info {
             pr_info.is_draft = Some(live_pr.is_draft);
             pr_info.state = pr_state.clone();
+        } else {
+            meta.pr_info = Some(PrInfo {
+                number: live_pr.number,
+                state: pr_state.clone(),
+                is_draft: Some(live_pr.is_draft),
+            });
         }
 
         // Reconcile PR base with parent: if the live PR base differs from
         // our tracked parent and the live base is a known branch, update.
-        if !live_pr.base.is_empty() && live_pr.base != meta.parent_branch_name {
+        if !newly_linked && !live_pr.base.is_empty() && live_pr.base != meta.parent_branch_name {
             let base_is_known =
                 live_pr.base == stack.trunk || stack.branches.contains_key(&live_pr.base);
             if base_is_known {

@@ -1,10 +1,10 @@
 use crate::commands::sync::{
     BlockingWorktreeCleanup, GetScope, MergeType, MergedBranchInfo, PartialMergeReason,
-    StashPolicy, count_commits_between, diff_line_stats_between, fetch_tracked_prs,
-    find_merged_branches, find_upstream_gone_branches, imported_branches_for_cleanup,
-    init_forge_client, is_ancestor, local_branch_exists, local_changes_already_on,
-    plan_blocking_worktree_cleanup, print_cleanup_candidates, print_retained_closed_prs,
-    resolve_fallback_parent_skipping_doomed, resolve_ref_oid, retained_closed_prs, tracked_prs,
+    StashPolicy, count_commits_between, diff_line_stats_between, find_merged_branches,
+    find_upstream_gone_branches, imported_branches_for_cleanup, is_ancestor, local_branch_exists,
+    local_changes_already_on, patch_stack_pr_states_in_memory, plan_blocking_worktree_cleanup,
+    print_cleanup_candidates, print_retained_closed_prs, resolve_fallback_parent_skipping_doomed,
+    resolve_ref_oid, retained_closed_prs,
 };
 use crate::config::Config;
 use crate::engine::branch_detect::has_unique_commits_since_any_base;
@@ -260,22 +260,6 @@ pub(super) fn would_need_restack(
         .filter(|b| needs.contains(b.as_str()))
         .cloned()
         .collect()
-}
-
-fn patch_stack_pr_states_in_memory(stack: &mut Stack, repo: &GitRepo, config: &Config) {
-    let tracked = tracked_prs(stack);
-    if tracked.is_empty() {
-        return;
-    }
-    let Some((rt, client)) = init_forge_client(repo, config) else {
-        return;
-    };
-    for (branch_name, live_pr) in rt.block_on(fetch_tracked_prs(&client, tracked)) {
-        if let Some(br) = stack.branches.get_mut(&branch_name) {
-            br.pr_state = Some(live_pr.state.to_uppercase());
-            br.pr_is_draft = Some(live_pr.is_draft);
-        }
-    }
 }
 
 pub fn run(options: SyncPlanOptions) -> Result<()> {

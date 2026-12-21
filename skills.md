@@ -403,7 +403,7 @@ stax sync --get --all-stacks       # Reconcile every tracked branch in every sta
 # --json scripting entry points: stax sync --json --force (delete all merged); stax sync --json (skip deletions needing confirmation); stax sync --dry-run --json (read-only plan); dirty tree → success:false, error.kind:dirty_working_tree, non-zero exit; error message names --stash; stax sync --json --stash succeeds on a dirty tree (stashes before sync, restores after); --json conflicts with --continue.
 # trunk.action values: up_to_date · fast_forwarded · reset · diverged · failed · unknown. On early-bail paths (dirty tree, non-interactive) trunk.action is "unknown" because finalize never runs — intended.
 
-stax sweep                         # Classify ALL local branches (merged/closed-pr/gone/stale/active) — read-only
+stax sweep                         # Classify ALL local branches (merged/closed-pr/gone/stale/active) — read-only; reads live PR state from the forge (incl. head-branch lookup for tracked branches with no PR link), falls back to metadata offline
 stax sweep --delete                # Delete merged/tracked-merged PRs + safe upstream-gone branches; closed PRs stay
 stax sweep --delete --include-closed # Also discard closed-but-unmerged PR branches (confirmed)
 stax sweep --delete --include-stale  # Also delete stale branches

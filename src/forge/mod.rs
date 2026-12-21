@@ -118,6 +118,15 @@ impl ForgeClient {
         dispatch!(self, find_pr(branch))
     }
 
+    /// Latest PR of any state for a head branch, with its head commit SHA.
+    /// GitHub only; other forges report `None` so callers fall back to git.
+    pub async fn find_latest_pr_by_head(&self, branch: &str) -> Result<Option<(PrInfo, String)>> {
+        match self {
+            Self::GitHub(c) => c.find_latest_pr_by_head(branch).await,
+            Self::GitLab(_) | Self::Gitea(_) => Ok(None),
+        }
+    }
+
     pub async fn list_open_prs_by_head(&self) -> Result<HashMap<String, PrInfoWithHead>> {
         dispatch!(self, list_open_prs_by_head())
     }
