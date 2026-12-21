@@ -1454,7 +1454,10 @@ impl SyncContext {
         } else if self.delete_confirm_strategy == DeleteConfirmStrategy::BulkNonBlocking {
             if let Some(cleanup) = blocking {
                 if !self.can_prompt {
-                    Ok(SyncBranchDeleteAction::Skip)
+                    // `confirm_delete = false` is an explicit opt-out of confirmation
+                    // and nobody is there to ask: delete the branch but keep the
+                    // linked worktree (detached), exactly like `--force`.
+                    Ok(SyncBranchDeleteAction::PreserveWorktree)
                 } else {
                     choose_linked_worktree_delete_action(branch, cleanup)
                 }
