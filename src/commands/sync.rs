@@ -1,4 +1,6 @@
-use crate::cache::{CiCache, CiHistorySyncStamp, ci_history_recording_due};
+use crate::cache::{
+    CiCache, CiHistorySyncStamp, PrLookupMissCache, ci_history_recording_due, current_unix_time,
+};
 use crate::commands::ci::{fetch_ci_statuses, record_ci_history};
 use crate::commands::restack_conflict::{RestackConflictContext, print_restack_conflict};
 use crate::commands::worktree::{
@@ -3615,35 +3617,79 @@ pub(super) async fn fetch_tracked_prs(
 /// These are invisible to `fetch_tracked_prs`; without a head-based lookup a
 /// squash-merged or closed PR for them is never noticed (git ancestry and
 /// patch-ids cannot see squash merges, and the remote branch may be gone).
-/// They are looked up on every sync and sweep until a terminal PR is found, so
-/// the per-run API cost grows with the number of such branches.
+/// A branch whose lookup found nothing is not asked about again for the same
+/// commit until the miss cache expires (see `PrLookupMissCache`), so the
+/// per-run API cost does not grow with every sync/sweep.
 pub(super) fn unlinked_tracked_branches(repo: &GitRepo, stack: &Stack) -> Vec<(String, String)> {
+    let misses = repo
+        .common_git_dir()
+        .ok()
+        .map(|dir| PrLookupMissCache::load(&dir));
+    let now = current_unix_time();
     stack
         .branches
         .iter()
         .filter(|(name, info)| *name != &stack.trunk && info.pr_number.is_none())
         .filter_map(|(name, _)| Some((name.clone(), repo.branch_commit(name).ok()?)))
+        .filter(|(name, tip)| {
+            !misses
+                .as_ref()
+                .is_some_and(|cache| cache.is_fresh_miss(name, tip, now))
+        })
         .collect()
 }
 
 /// Look up the PR for each unlinked branch by head name. Only a MERGED or
 /// CLOSED PR whose head commit equals the local tip is returned: a reused
 /// branch name or local commits made after the PR must not be mistaken for
-/// the finished PR.
+/// the finished PR. Lookups that completed without such a PR are remembered in
+/// the miss cache; failed lookups are not, so an outage is retried next run.
 pub(super) async fn discover_unlinked_prs(
     client: &ForgeClient,
+    git_dir: Option<&Path>,
     unlinked: Vec<(String, String)>,
 ) -> Vec<(String, ForgePrInfo)> {
-    stream::iter(unlinked.into_iter().map(|(name, tip)| async move {
-        let (pr, head_sha) = client.find_latest_pr_by_head(&name).await.ok()??;
-        let terminal =
-            pr.state.eq_ignore_ascii_case("merged") || pr.state.eq_ignore_ascii_case("closed");
-        (terminal && head_sha == tip).then_some((name, pr))
+    enum Lookup {
+        Found(String, ForgePrInfo),
+        Miss(String, String),
+        Failed,
+    }
+    let results: Vec<Lookup> = stream::iter(unlinked.into_iter().map(|(name, tip)| async move {
+        match client.find_latest_pr_by_head(&name).await {
+            Err(_) => Lookup::Failed,
+            Ok(Some((pr, head_sha)))
+                if head_sha == tip
+                    && (pr.state.eq_ignore_ascii_case("merged")
+                        || pr.state.eq_ignore_ascii_case("closed")) =>
+            {
+                Lookup::Found(name, pr)
+            }
+            Ok(_) => Lookup::Miss(name, tip),
+        }
     }))
     .buffer_unordered(PR_METADATA_REFRESH_CONCURRENCY)
-    .filter_map(futures_util::future::ready)
     .collect()
-    .await
+    .await;
+
+    let mut found = Vec::new();
+    let mut misses = Vec::new();
+    for result in results {
+        match result {
+            Lookup::Found(name, pr) => found.push((name, pr)),
+            Lookup::Miss(name, tip) => misses.push((name, tip)),
+            Lookup::Failed => {}
+        }
+    }
+    if let (Some(git_dir), false) = (git_dir, misses.is_empty()) {
+        let mut cache = PrLookupMissCache::load(git_dir);
+        let now = current_unix_time();
+        for (name, tip) in &misses {
+            cache.record_miss(name, tip, now);
+        }
+        cache.prune(now, &|_| true);
+        let _ = cache.save(git_dir);
+    }
+    found
 }
 
 /// Overlay live forge PR state onto an in-memory stack without writing metadata.
@@ -3664,11 +3710,12 @@ pub(super) fn patch_stack_pr_states_in_memory(
     let Some((rt, client)) = init_forge_client(repo, config) else {
         return;
     };
+    let git_dir = repo.common_git_dir().ok();
     let timer = LiveTimer::maybe_new(show_progress, "Refresh PR state");
     let (mut live_prs, discovered) = rt.block_on(async {
         tokio::join!(
             fetch_tracked_prs(&client, tracked),
-            discover_unlinked_prs(&client, unlinked)
+            discover_unlinked_prs(&client, git_dir.as_deref(), unlinked)
         )
     });
     live_prs.extend(discovered);
@@ -3743,7 +3790,7 @@ fn refresh_pr_draft_states(
     let (live_prs, discovered) = rt.block_on(async {
         tokio::join!(
             fetch_tracked_prs(&client, tracked_pr_branches),
-            discover_unlinked_prs(&client, unlinked)
+            discover_unlinked_prs(&client, Some(cache_dir.as_path()), unlinked)
         )
     });
 
@@ -4105,7 +4152,12 @@ fn last_remote_tip_ref(branch: &str) -> String {
 // tracking ref nor the saved tip exists, e.g. `sync --full` / `git fetch --prune`
 // dropped the tracking ref before a sync could save it. Record the pushed tip
 // in branch metadata at submit time if that case matters.
-fn unpublished_commit_count(workdir: &Path, remote_name: &str, trunk: &str, branch: &str) -> usize {
+pub(super) fn unpublished_commit_count(
+    workdir: &Path,
+    remote_name: &str,
+    trunk: &str,
+    branch: &str,
+) -> usize {
     let tracking = format!("refs/remotes/{}/{}", remote_name, branch);
     let saved_tip = last_remote_tip_ref(branch);
     let remote_branch = if git_ref_exists(workdir, &tracking) {

@@ -1123,3 +1123,99 @@ async fn unlinked_branch_with_open_pr_stays_active_and_unlinked() {
         TestRepo::stdout(&repo.git(&["cat-file", "-p", "refs/branch-metadata/unlinked-open"]));
     assert!(!meta.contains("prInfo"), "{meta}");
 }
+
+#[test]
+fn sweep_keeps_merged_pr_branch_with_commits_added_after_last_push() {
+    let repo = TestRepo::new_with_remote();
+    repo.run_stax(&["init"]).assert_success();
+    repo.run_stax(&["bc", "merged-then-extended"])
+        .assert_success();
+    repo.create_file("pushed.txt", "pushed before merge");
+    repo.commit("Pushed work");
+    repo.git(&["push", "-u", "origin", "merged-then-extended"])
+        .assert_success();
+    repo.create_file("after-merge.txt", "local work after the PR merged");
+    repo.commit("Unpublished follow-up");
+    write_branch_pr_metadata_with_state(&repo, "merged-then-extended", "main", 45, "MERGED");
+    repo.run_stax(&["t"]).assert_success();
+
+    let output = repo.run_stax(&["sweep", "--json"]);
+    output.assert_success();
+    let rows: Value = serde_json::from_slice(&output.stdout).expect("valid sweep JSON");
+    let branch = rows["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "merged-then-extended")
+        .expect("branch should be listed");
+    assert_ne!(
+        branch["status"], "merged",
+        "unpublished local commits must not be swept as merged"
+    );
+
+    repo.run_stax(&["sweep", "--delete", "--force"])
+        .assert_success();
+    assert!(
+        repo.list_branches()
+            .contains(&"merged-then-extended".to_string())
+    );
+}
+
+async fn head_lookup_count(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r.url.path() == "/repos/test-owner/test-repo/pulls" && r.method.as_str() == "GET"
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn unlinked_branch_without_terminal_pr_is_not_requeried_until_it_moves() {
+    let (repo, server, tip) = forge_fixture("cached-miss").await;
+    mount_head_lookup(
+        &server,
+        "cached-miss",
+        forge_pr_json(21, "cached-miss", &tip, "open", false),
+    )
+    .await;
+
+    sweep_json_statuses(&repo);
+    assert_eq!(head_lookup_count(&server).await, 1);
+    sweep_json_statuses(&repo);
+    assert_eq!(
+        head_lookup_count(&server).await,
+        1,
+        "second run should be served from the miss cache"
+    );
+
+    // A new commit moves the tip, so the cached miss no longer applies.
+    repo.run_stax(&["co", "cached-miss"]).assert_success();
+    repo.create_file("more.txt", "new work");
+    repo.commit("more work");
+    repo.run_stax(&["t"]).assert_success();
+    sweep_json_statuses(&repo);
+    assert_eq!(head_lookup_count(&server).await, 2);
+}
+
+#[tokio::test]
+async fn failed_head_lookup_is_not_cached() {
+    let (repo, server, _tip) = forge_fixture("flaky-lookup").await;
+    Mock::given(method("GET"))
+        .and(path("/repos/test-owner/test-repo/pulls"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    sweep_json_statuses(&repo);
+    let after_first = head_lookup_count(&server).await;
+    assert!(after_first >= 1);
+    sweep_json_statuses(&repo);
+    assert!(
+        head_lookup_count(&server).await > after_first,
+        "an outage must be retried on the next run"
+    );
+}
