@@ -92,3 +92,35 @@ fn test_create_preserves_case_when_lowercase_disabled() {
 
     assert_eq!(repo.current_branch(), "Bump-Fastlane-Version");
 }
+
+#[test]
+fn create_from_staged_changes_in_sha256_repository() {
+    let repo = TestRepo::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let git = |args: &[&str]| {
+        let output = repo.git_in(path, args);
+        output.assert_success();
+        TestRepo::stdout(&output).trim().to_owned()
+    };
+    git(&["init", "-b", "main", "--object-format=sha256"]);
+    git(&["config", "user.name", "Test User"]);
+    git(&["config", "user.email", "test@example.org"]);
+    git(&["commit", "--allow-empty", "-m", "base"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    assert_eq!(base.len(), 64);
+    std::fs::write(path.join("sample"), "example").unwrap();
+    git(&["add", "sample"]);
+
+    repo.run_stax_in(path, &["wt", "ls"])
+        .assert_success()
+        .assert_stdout_contains("main");
+    repo.run_stax_in(path, &["create", "-m", "Add sample"])
+        .assert_success();
+
+    assert_eq!(git(&["branch", "--show-current"]), "add-sample");
+    assert_eq!(git(&["rev-parse", "main"]), base);
+    assert_eq!(git(&["rev-parse", "HEAD^"]), base);
+    assert_eq!(git(&["show", "HEAD:sample"]), "example");
+    repo.run_stax_in(path, &["validate"]).assert_success();
+}
