@@ -113,6 +113,8 @@ single_stack = "on"    # "on" | "off"
 # confirm_delete = true # false: `st sync` / `st get` delete merged branches without asking;
                         # without a terminal, true keeps them (use `st sync --force`)
                         # (branches checked out in a linked worktree still prompt on a terminal)
+# remove_worktrees = false # true (with confirm_delete = false, or when you pick "delete all" in the Sync plan): also remove a merged branch's
+                          # clean linked worktree instead of asking; dirty worktrees still ask
 # ci_history_interval_days = 3 # record CI timings of merged branches during sync at most once
                                # per N days (0 = every sync). Sync skipped by the throttle does
                                # not sample the branches it deletes; `st ci` and `st merge`
