@@ -1160,3 +1160,62 @@ fn sweep_keeps_merged_pr_branch_with_commits_added_after_last_push() {
             .contains(&"merged-then-extended".to_string())
     );
 }
+
+async fn head_lookup_count(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r.url.path() == "/repos/test-owner/test-repo/pulls" && r.method.as_str() == "GET"
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn unlinked_branch_without_terminal_pr_is_not_requeried_until_it_moves() {
+    let (repo, server, tip) = forge_fixture("cached-miss").await;
+    mount_head_lookup(
+        &server,
+        "cached-miss",
+        forge_pr_json(21, "cached-miss", &tip, "open", false),
+    )
+    .await;
+
+    sweep_json_statuses(&repo);
+    assert_eq!(head_lookup_count(&server).await, 1);
+    sweep_json_statuses(&repo);
+    assert_eq!(
+        head_lookup_count(&server).await,
+        1,
+        "second run should be served from the miss cache"
+    );
+
+    // A new commit moves the tip, so the cached miss no longer applies.
+    repo.run_stax(&["co", "cached-miss"]).assert_success();
+    repo.create_file("more.txt", "new work");
+    repo.commit("more work");
+    repo.run_stax(&["t"]).assert_success();
+    sweep_json_statuses(&repo);
+    assert_eq!(head_lookup_count(&server).await, 2);
+}
+
+#[tokio::test]
+async fn failed_head_lookup_is_not_cached() {
+    let (repo, server, _tip) = forge_fixture("flaky-lookup").await;
+    Mock::given(method("GET"))
+        .and(path("/repos/test-owner/test-repo/pulls"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    sweep_json_statuses(&repo);
+    let after_first = head_lookup_count(&server).await;
+    assert!(after_first >= 1);
+    sweep_json_statuses(&repo);
+    assert!(
+        head_lookup_count(&server).await > after_first,
+        "an outage must be retried on the next run"
+    );
+}

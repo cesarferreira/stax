@@ -900,8 +900,59 @@ impl AheadBehindCache {
     }
 }
 
-#[cfg(test)]
-fn current_unix_time() -> u64 {
+/// How long a "no merged/closed PR for this branch at this commit" lookup result
+/// is trusted before the forge is asked again.
+pub(crate) const PR_LOOKUP_MISS_TTL_SECS: u64 = 3600;
+
+/// Forge head-branch lookups that found no merged or closed PR matching the
+/// local tip (no PR at all, an open PR, or a PR for a different commit).
+///
+/// Keyed by branch and tip, so a moved branch is always a miss of this cache.
+/// Entries also expire after [`PR_LOOKUP_MISS_TTL_SECS`] so a PR merged or
+/// closed later is still noticed. Failed lookups are never recorded.
+#[derive(Serialize, Deserialize, Debug, Default)]
+pub struct PrLookupMissCache {
+    /// branch -> (tip sha, unix time of the lookup)
+    entries: HashMap<String, (String, u64)>,
+}
+
+impl PrLookupMissCache {
+    fn cache_path(git_dir: &Path) -> PathBuf {
+        git_dir.join("stax").join("pr-lookup-miss-cache.json")
+    }
+
+    pub fn load(git_dir: &Path) -> Self {
+        fs::read_to_string(Self::cache_path(git_dir))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// Best-effort: a cache that cannot be written only costs a repeat lookup.
+    pub fn save(&self, git_dir: &Path) -> Result<()> {
+        store_hint(&Self::cache_path(git_dir), self)
+    }
+
+    pub fn is_fresh_miss(&self, branch: &str, tip: &str, now: u64) -> bool {
+        self.entries.get(branch).is_some_and(|(cached_tip, at)| {
+            cached_tip == tip && now.saturating_sub(*at) < PR_LOOKUP_MISS_TTL_SECS
+        })
+    }
+
+    pub fn record_miss(&mut self, branch: &str, tip: &str, now: u64) {
+        self.entries
+            .insert(branch.to_string(), (tip.to_string(), now));
+    }
+
+    /// Drop expired entries and branches that no longer exist.
+    pub fn prune(&mut self, now: u64, live_branches: &dyn Fn(&str) -> bool) {
+        self.entries.retain(|branch, (_, at)| {
+            now.saturating_sub(*at) < PR_LOOKUP_MISS_TTL_SECS && live_branches(branch)
+        });
+    }
+}
+
+pub(crate) fn current_unix_time() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -914,6 +965,40 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::thread;
     use tempfile::TempDir;
+
+    #[test]
+    fn pr_lookup_miss_is_keyed_by_tip_and_expires() {
+        let mut cache = PrLookupMissCache::default();
+        cache.record_miss("feat", "aaa", 1_000);
+        assert!(cache.is_fresh_miss("feat", "aaa", 1_000 + PR_LOOKUP_MISS_TTL_SECS - 1));
+        assert!(!cache.is_fresh_miss("feat", "aaa", 1_000 + PR_LOOKUP_MISS_TTL_SECS));
+        assert!(
+            !cache.is_fresh_miss("feat", "bbb", 1_001),
+            "moved tip is a miss"
+        );
+        assert!(!cache.is_fresh_miss("other", "aaa", 1_001));
+    }
+
+    #[test]
+    fn pr_lookup_miss_cache_round_trips_and_prunes() {
+        let dir = TempDir::new().unwrap();
+        let mut cache = PrLookupMissCache::default();
+        cache.record_miss("keep", "aaa", 5_000);
+        cache.record_miss("gone", "bbb", 5_000);
+        cache.record_miss("old", "ccc", 1);
+        cache.prune(5_001, &|b| b != "gone");
+        cache.save(dir.path()).unwrap();
+
+        let loaded = PrLookupMissCache::load(dir.path());
+        assert!(loaded.is_fresh_miss("keep", "aaa", 5_001));
+        assert!(!loaded.is_fresh_miss("gone", "bbb", 5_001));
+        assert!(!loaded.is_fresh_miss("old", "ccc", 5_001));
+        assert!(
+            PrLookupMissCache::load(&dir.path().join("nope"))
+                .entries
+                .is_empty()
+        );
+    }
 
     #[test]
     fn ci_history_recording_due_rules() {
