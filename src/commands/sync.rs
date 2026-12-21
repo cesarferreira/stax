@@ -3612,6 +3612,8 @@ pub(super) async fn fetch_tracked_prs(
 /// These are invisible to `fetch_tracked_prs`; without a head-based lookup a
 /// squash-merged or closed PR for them is never noticed (git ancestry and
 /// patch-ids cannot see squash merges, and the remote branch may be gone).
+/// They are looked up on every sync and sweep until a terminal PR is found, so
+/// the per-run API cost grows with the number of such branches.
 pub(super) fn unlinked_tracked_branches(repo: &GitRepo, stack: &Stack) -> Vec<(String, String)> {
     stack
         .branches
@@ -3645,7 +3647,12 @@ pub(super) async fn discover_unlinked_prs(
 /// Used by read-only paths (`sync --dry-run`, `sweep`), which otherwise only
 /// see the PR state stored at the last submit/sync. Silently does nothing when
 /// the forge is unreachable or unauthenticated.
-pub(super) fn patch_stack_pr_states_in_memory(stack: &mut Stack, repo: &GitRepo, config: &Config) {
+pub(super) fn patch_stack_pr_states_in_memory(
+    stack: &mut Stack,
+    repo: &GitRepo,
+    config: &Config,
+    show_progress: bool,
+) {
     let tracked = tracked_prs(stack);
     let unlinked = unlinked_tracked_branches(repo, stack);
     if tracked.is_empty() && unlinked.is_empty() {
@@ -3654,6 +3661,7 @@ pub(super) fn patch_stack_pr_states_in_memory(stack: &mut Stack, repo: &GitRepo,
     let Some((rt, client)) = init_forge_client(repo, config) else {
         return;
     };
+    let timer = LiveTimer::maybe_new(show_progress, "Refresh PR state");
     let (mut live_prs, discovered) = rt.block_on(async {
         tokio::join!(
             fetch_tracked_prs(&client, tracked),
@@ -3661,6 +3669,7 @@ pub(super) fn patch_stack_pr_states_in_memory(stack: &mut Stack, repo: &GitRepo,
         )
     });
     live_prs.extend(discovered);
+    LiveTimer::maybe_finish_timed(timer);
     for (branch_name, live_pr) in live_prs {
         if let Some(br) = stack.branches.get_mut(&branch_name) {
             br.pr_number = Some(live_pr.number);

@@ -409,7 +409,7 @@ pub fn run(options: SyncPlanOptions) -> Result<()> {
     let current = current?;
 
     // Patch PR states in memory BEFORE any &Stack borrows for detection
-    patch_stack_pr_states_in_memory(&mut stack, &repo, &config);
+    patch_stack_pr_states_in_memory(&mut stack, &repo, &config, !quiet);
 
     // --- Trunk section ---
     let on_trunk = current == trunk;

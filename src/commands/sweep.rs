@@ -33,7 +33,7 @@ pub fn run(
     // Stored PR state is only as fresh as the last submit/sync and is absent for
     // branches stax never linked to a PR; consult the forge so squash-merged and
     // closed PRs (invisible to git ancestry/patch-ids) are classified correctly.
-    patch_stack_pr_states_in_memory(&mut stack, &repo, &config);
+    patch_stack_pr_states_in_memory(&mut stack, &repo, &config, !json);
 
     let remote_name = config.remote_name();
     let remote_trunk_ref = format!("{}/{}", remote_name, trunk);

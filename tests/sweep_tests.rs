@@ -1003,3 +1003,123 @@ async fn sync_dry_run_offers_squash_merged_branch_without_stored_pr_link() {
     let merged = doc["merged_candidates"].to_string();
     assert!(merged.contains("dry-run-merged"), "{doc}");
 }
+
+async fn mount_head_lookup(server: &MockServer, branch: &str, pr: Value) {
+    Mock::given(method("GET"))
+        .and(path("/repos/test-owner/test-repo/pulls"))
+        .and(query_param("head", format!("test-owner:{branch}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([pr])))
+        .mount(server)
+        .await;
+}
+
+fn metadata_ref_exists(repo: &TestRepo, branch: &str) -> bool {
+    repo.git(&[
+        "show-ref",
+        "--verify",
+        "--quiet",
+        &format!("refs/branch-metadata/{branch}"),
+    ])
+    .status
+    .success()
+}
+
+#[tokio::test]
+async fn sync_deletes_unlinked_squash_merged_branch_and_undo_restores_it() {
+    let (repo, server, tip) = forge_fixture("sync-unlinked-merged").await;
+    mount_head_lookup(
+        &server,
+        "sync-unlinked-merged",
+        forge_pr_json(11, "sync-unlinked-merged", &tip, "closed", true),
+    )
+    .await;
+
+    let out = repo.run_stax_with_env(
+        &["sync", "--json", "--force"],
+        &[("STAX_GITHUB_TOKEN", "test-token")],
+    );
+    out.assert_success();
+    assert!(
+        !repo
+            .list_branches()
+            .contains(&"sync-unlinked-merged".to_string()),
+        "real sync should delete the unlinked squash-merged branch"
+    );
+    assert!(!metadata_ref_exists(&repo, "sync-unlinked-merged"));
+
+    repo.run_stax_with_env(&["undo", "--yes"], &[("STAX_GITHUB_TOKEN", "test-token")])
+        .assert_success();
+    assert!(
+        repo.list_branches()
+            .contains(&"sync-unlinked-merged".to_string()),
+        "undo should restore the branch"
+    );
+    assert!(
+        metadata_ref_exists(&repo, "sync-unlinked-merged"),
+        "undo should restore the metadata ref"
+    );
+}
+
+#[tokio::test]
+async fn unlinked_closed_pr_is_reported_by_sweep_and_kept_and_linked_by_sync() {
+    let (repo, server, tip) = forge_fixture("unlinked-closed").await;
+    mount_head_lookup(
+        &server,
+        "unlinked-closed",
+        forge_pr_json(12, "unlinked-closed", &tip, "closed", false),
+    )
+    .await;
+    let env = [("STAX_GITHUB_TOKEN", "test-token")];
+
+    let statuses = sweep_json_statuses(&repo);
+    assert!(
+        statuses.contains(&("unlinked-closed".into(), "closed-pr".into())),
+        "{statuses:?}"
+    );
+
+    let out = repo.run_stax_with_env(&["sync", "--json", "--force"], &env);
+    out.assert_success();
+    let doc: Value = serde_json::from_str(&TestRepo::stdout(&out)).expect("valid sync json");
+    assert!(
+        doc["closed_prs"].to_string().contains("unlinked-closed"),
+        "{doc}"
+    );
+    assert!(
+        repo.list_branches()
+            .contains(&"unlinked-closed".to_string())
+    );
+
+    let meta = repo.git(&["cat-file", "-p", "refs/branch-metadata/unlinked-closed"]);
+    let meta = TestRepo::stdout(&meta);
+    assert!(
+        meta.contains("\"number\":12") || meta.contains("\"number\": 12"),
+        "{meta}"
+    );
+    assert!(meta.contains("CLOSED"), "{meta}");
+}
+
+#[tokio::test]
+async fn unlinked_branch_with_open_pr_stays_active_and_unlinked() {
+    let (repo, server, tip) = forge_fixture("unlinked-open").await;
+    mount_head_lookup(
+        &server,
+        "unlinked-open",
+        forge_pr_json(13, "unlinked-open", &tip, "open", false),
+    )
+    .await;
+
+    let statuses = sweep_json_statuses(&repo);
+    assert!(
+        statuses.contains(&("unlinked-open".into(), "active".into())),
+        "{statuses:?}"
+    );
+    repo.run_stax_with_env(
+        &["sync", "--json", "--force"],
+        &[("STAX_GITHUB_TOKEN", "test-token")],
+    )
+    .assert_success();
+    assert!(repo.list_branches().contains(&"unlinked-open".to_string()));
+    let meta =
+        TestRepo::stdout(&repo.git(&["cat-file", "-p", "refs/branch-metadata/unlinked-open"]));
+    assert!(!meta.contains("prInfo"), "{meta}");
+}
