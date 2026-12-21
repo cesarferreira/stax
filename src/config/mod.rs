@@ -122,6 +122,11 @@ pub struct SyncConfig {
     /// worktree still prompt.
     #[serde(default = "default_true")]
     pub confirm_delete: bool,
+    /// With `confirm_delete = false`, also remove the linked worktree of a
+    /// merged branch (instead of asking) before deleting the branch
+    /// (default: false). Dirty worktrees are never removed automatically.
+    #[serde(default)]
+    pub remove_worktrees: bool,
     /// Record merged-branch CI timings during sync at most once per this many
     /// days (default: 3). `0` records on every sync.
     #[serde(default = "default_ci_history_interval_days")]
@@ -137,6 +142,7 @@ impl Default for SyncConfig {
         Self {
             fetch_tags: false,
             confirm_delete: true,
+            remove_worktrees: false,
             ci_history_interval_days: default_ci_history_interval_days(),
         }
     }

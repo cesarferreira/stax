@@ -765,6 +765,7 @@ fn test_default_toml_serializes() {
     assert!(s.contains("[worktree.hooks]"));
     assert!(s.contains("[sync]"));
     assert!(s.contains("# confirm_delete = true"));
+    assert!(s.contains("# remove_worktrees = false"));
     assert!(s.contains("# ci_history_interval_days = 3"));
     assert!(s.contains("[undo]"));
     assert!(s.contains("# auto_prune = true"));

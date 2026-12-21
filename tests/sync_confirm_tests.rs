@@ -246,6 +246,38 @@ fn sync_confirm_delete_false_still_asks_about_linked_worktree() {
 }
 
 #[test]
+fn sync_remove_worktrees_removes_linked_worktree_without_prompt() {
+    let (repo, feature) = repo_with_merged_feature("feat-remove-worktrees");
+    let worktree_root = tempfile::tempdir().expect("create worktree root");
+    let worktree = worktree_root.path().join("feature-worktree");
+    assert!(
+        repo.git(&[
+            "worktree",
+            "add",
+            worktree.to_str().expect("utf8 worktree path"),
+            &feature,
+        ])
+        .status
+        .success()
+    );
+
+    let home = repo.clean_home();
+    write_home_config(
+        &home,
+        "[sync]\nconfirm_delete = false\nremove_worktrees = true\n",
+    );
+    let out = run_stax_in_script_with_env(&repo.path(), &["sync"], "", &[("HOME", &home)]);
+    assert!(out.status.success(), "stderr: {}", TestRepo::stderr(&out));
+    let stdout = TestRepo::stdout(&out);
+    assert!(
+        !stdout.contains("What should stax do?"),
+        "remove_worktrees = true must not prompt: {stdout}"
+    );
+    assert!(!worktree.exists(), "worktree should be removed");
+    assert!(!branch_exists(&repo, &feature));
+}
+
+#[test]
 fn sync_confirm_delete_false_keeps_quiet_mode_non_destructive() {
     let (repo, feature) = repo_with_merged_feature("feat-no-confirm-quiet");
 
