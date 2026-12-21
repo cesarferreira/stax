@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use octocrab::models::pulls::{Base, Head, PullRequest};
+use octocrab::params::Direction;
 use octocrab::params::State;
 use octocrab::params::pulls::Sort;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -476,6 +477,45 @@ impl GitHubClient {
 
         let prs_by_head = self.list_open_prs_by_head().await?;
         Ok(prs_by_head.get(branch).cloned().map(|pr| pr.info))
+    }
+
+    /// Find the most recent PR of any state (open, merged, closed) whose head is
+    /// `branch`, returning its info plus the head commit SHA.
+    ///
+    /// Used for tracked branches with no stored PR number, where the open-only
+    /// lookups above can never see a merged or closed PR.
+    pub async fn find_latest_pr_by_head(&self, branch: &str) -> Result<Option<(PrInfo, String)>> {
+        self.record_api_call("pulls.list.head.all");
+        let prs = self
+            .octocrab
+            .pulls(&self.owner, &self.repo)
+            .list()
+            .state(State::All)
+            .head(format!("{}:{}", self.owner, branch))
+            .per_page(20u8)
+            .sort(Sort::Created)
+            .direction(Direction::Descending)
+            .send()
+            .await
+            .context("Failed to list PRs by head")
+            .map_err(|e| self.enrich_api_error(e))?;
+
+        for pr in &prs.items {
+            let head = octocrab_pr_head(pr);
+            if head.ref_field != branch {
+                continue;
+            }
+            let state = if pr.merged_at.is_some() {
+                "MERGED".to_string()
+            } else {
+                octocrab_pr_state(pr).to_uppercase()
+            };
+            return Ok(Some((
+                octocrab_pr_info_with_state(pr, state)?,
+                head.sha.clone(),
+            )));
+        }
+        Ok(None)
     }
 
     /// List all open PRs and index them by head branch name

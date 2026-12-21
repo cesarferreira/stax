@@ -1,3 +1,4 @@
+use crate::commands::sync::patch_stack_pr_states_in_memory;
 use crate::config::Config;
 use crate::engine::branch_detect::{
     MergeType, MergedBranchInfo, StaleBranchInfo, find_merged_branches_all, find_stale_branches,
@@ -23,11 +24,16 @@ pub fn run(
     json: bool,
 ) -> Result<()> {
     let repo = GitRepo::open()?;
-    let stack = Stack::load(&repo)?;
+    let mut stack = Stack::load(&repo)?;
     let current = repo.current_branch()?;
     let trunk = stack.trunk.clone();
     let workdir = repo.workdir()?.to_path_buf();
     let config = Config::load()?;
+
+    // Stored PR state is only as fresh as the last submit/sync and is absent for
+    // branches stax never linked to a PR; consult the forge so squash-merged and
+    // closed PRs (invisible to git ancestry/patch-ids) are classified correctly.
+    patch_stack_pr_states_in_memory(&mut stack, &repo, &config, !json);
 
     let remote_name = config.remote_name();
     let remote_trunk_ref = format!("{}/{}", remote_name, trunk);

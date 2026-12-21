@@ -1,9 +1,13 @@
 use crate::common;
 
+use common::github_mock::write_stax_config;
 use common::{OutputAssertions, TestRepo};
 use serde_json::Value;
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
+use wiremock::matchers::{method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -844,4 +848,278 @@ fn sweep_ignores_worktree_checkout_marker() {
         "trunk checked out in another worktree must not be swept: {:?}",
         names
     );
+}
+
+// ---------------------------------------------------------------------------
+// Forge PR state (squash merges are invisible to git ancestry / patch-ids)
+// ---------------------------------------------------------------------------
+
+fn forge_pr_json(number: u64, head: &str, sha: &str, state: &str, merged: bool) -> Value {
+    serde_json::json!({
+        "url": format!("https://api.github.com/repos/test-owner/test-repo/pulls/{number}"),
+        "id": number,
+        "number": number,
+        "state": state,
+        "title": head,
+        "body": "",
+        "draft": false,
+        "merged_at": if merged { Value::from("2024-01-01T00:00:00Z") } else { Value::Null },
+        "head": { "ref": head, "sha": sha, "label": format!("test-owner:{head}") },
+        "base": { "ref": "main", "sha": "bbbb" },
+        "html_url": format!("https://github.com/test-owner/test-repo/pull/{number}")
+    })
+}
+
+/// Repo with a GitHub-like origin, a mock forge, and an unmerged (never
+/// squashed into trunk locally) tracked branch checked out of the way on main.
+async fn forge_fixture(branch: &str) -> (TestRepo, MockServer, String) {
+    let server = MockServer::start().await;
+    let repo = TestRepo::new_with_remote();
+    write_stax_config(Path::new(&repo.clean_home()), &server.uri(), "");
+    repo.configure_github_like_submit_remote();
+    repo.run_stax(&["bc", branch]).assert_success();
+    repo.create_file(&format!("{branch}.txt"), "squash-merged upstream");
+    repo.commit("work");
+    let tip = repo.get_commit_sha(branch);
+    repo.run_stax(&["t"]).assert_success();
+    (repo, server, tip)
+}
+
+fn sweep_json_statuses(repo: &TestRepo) -> Vec<(String, String)> {
+    let out = repo.run_stax_with_env(&["sweep", "--json"], &[("STAX_GITHUB_TOKEN", "test-token")]);
+    out.assert_success();
+    let doc: Value = serde_json::from_str(&TestRepo::stdout(&out)).expect("valid sweep json");
+    doc["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            (
+                b["name"].as_str().unwrap().to_string(),
+                b["status"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn sweep_finds_squash_merged_pr_for_branch_without_stored_pr_link() {
+    let (repo, server, tip) = forge_fixture("no-link-merged").await;
+    Mock::given(method("GET"))
+        .and(path("/repos/test-owner/test-repo/pulls"))
+        .and(query_param("head", "test-owner:no-link-merged"))
+        .and(query_param("state", "all"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([forge_pr_json(
+                5,
+                "no-link-merged",
+                &tip,
+                "closed",
+                true
+            )])),
+        )
+        .mount(&server)
+        .await;
+
+    let statuses = sweep_json_statuses(&repo);
+    assert!(
+        statuses.contains(&("no-link-merged".into(), "merged".into())),
+        "{statuses:?}"
+    );
+}
+
+#[tokio::test]
+async fn sweep_ignores_pr_whose_head_differs_from_local_tip() {
+    let (repo, server, _tip) = forge_fixture("reused-name").await;
+    Mock::given(method("GET"))
+        .and(path("/repos/test-owner/test-repo/pulls"))
+        .and(query_param("head", "test-owner:reused-name"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([forge_pr_json(
+                5,
+                "reused-name",
+                "0000000000000000000000000000000000000000",
+                "closed",
+                true
+            )])),
+        )
+        .mount(&server)
+        .await;
+
+    let statuses = sweep_json_statuses(&repo);
+    assert!(
+        statuses.contains(&("reused-name".into(), "active".into())),
+        "{statuses:?}"
+    );
+}
+
+#[tokio::test]
+async fn sweep_refreshes_stale_open_pr_state_from_forge() {
+    let (repo, server, tip) = forge_fixture("stale-open").await;
+    write_branch_pr_metadata_with_state(&repo, "stale-open", "main", 7, "OPEN");
+    Mock::given(method("GET"))
+        .and(path("/repos/test-owner/test-repo/pulls/7"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(forge_pr_json(
+            7,
+            "stale-open",
+            &tip,
+            "closed",
+            false,
+        )))
+        .mount(&server)
+        .await;
+
+    let statuses = sweep_json_statuses(&repo);
+    assert!(
+        statuses.contains(&("stale-open".into(), "closed-pr".into())),
+        "{statuses:?}"
+    );
+}
+
+#[tokio::test]
+async fn sync_dry_run_offers_squash_merged_branch_without_stored_pr_link() {
+    let (repo, server, tip) = forge_fixture("dry-run-merged").await;
+    Mock::given(method("GET"))
+        .and(path("/repos/test-owner/test-repo/pulls"))
+        .and(query_param("head", "test-owner:dry-run-merged"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([forge_pr_json(
+                9,
+                "dry-run-merged",
+                &tip,
+                "closed",
+                true
+            )])),
+        )
+        .mount(&server)
+        .await;
+
+    let out = repo.run_stax_with_env(
+        &["sync", "--dry-run", "--json"],
+        &[("STAX_GITHUB_TOKEN", "test-token")],
+    );
+    out.assert_success();
+    let doc: Value = serde_json::from_str(&TestRepo::stdout(&out)).expect("valid plan json");
+    let merged = doc["merged_candidates"].to_string();
+    assert!(merged.contains("dry-run-merged"), "{doc}");
+}
+
+async fn mount_head_lookup(server: &MockServer, branch: &str, pr: Value) {
+    Mock::given(method("GET"))
+        .and(path("/repos/test-owner/test-repo/pulls"))
+        .and(query_param("head", format!("test-owner:{branch}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([pr])))
+        .mount(server)
+        .await;
+}
+
+fn metadata_ref_exists(repo: &TestRepo, branch: &str) -> bool {
+    repo.git(&[
+        "show-ref",
+        "--verify",
+        "--quiet",
+        &format!("refs/branch-metadata/{branch}"),
+    ])
+    .status
+    .success()
+}
+
+#[tokio::test]
+async fn sync_deletes_unlinked_squash_merged_branch_and_undo_restores_it() {
+    let (repo, server, tip) = forge_fixture("sync-unlinked-merged").await;
+    mount_head_lookup(
+        &server,
+        "sync-unlinked-merged",
+        forge_pr_json(11, "sync-unlinked-merged", &tip, "closed", true),
+    )
+    .await;
+
+    let out = repo.run_stax_with_env(
+        &["sync", "--json", "--force"],
+        &[("STAX_GITHUB_TOKEN", "test-token")],
+    );
+    out.assert_success();
+    assert!(
+        !repo
+            .list_branches()
+            .contains(&"sync-unlinked-merged".to_string()),
+        "real sync should delete the unlinked squash-merged branch"
+    );
+    assert!(!metadata_ref_exists(&repo, "sync-unlinked-merged"));
+
+    repo.run_stax_with_env(&["undo", "--yes"], &[("STAX_GITHUB_TOKEN", "test-token")])
+        .assert_success();
+    assert!(
+        repo.list_branches()
+            .contains(&"sync-unlinked-merged".to_string()),
+        "undo should restore the branch"
+    );
+    assert!(
+        metadata_ref_exists(&repo, "sync-unlinked-merged"),
+        "undo should restore the metadata ref"
+    );
+}
+
+#[tokio::test]
+async fn unlinked_closed_pr_is_reported_by_sweep_and_kept_and_linked_by_sync() {
+    let (repo, server, tip) = forge_fixture("unlinked-closed").await;
+    mount_head_lookup(
+        &server,
+        "unlinked-closed",
+        forge_pr_json(12, "unlinked-closed", &tip, "closed", false),
+    )
+    .await;
+    let env = [("STAX_GITHUB_TOKEN", "test-token")];
+
+    let statuses = sweep_json_statuses(&repo);
+    assert!(
+        statuses.contains(&("unlinked-closed".into(), "closed-pr".into())),
+        "{statuses:?}"
+    );
+
+    let out = repo.run_stax_with_env(&["sync", "--json", "--force"], &env);
+    out.assert_success();
+    let doc: Value = serde_json::from_str(&TestRepo::stdout(&out)).expect("valid sync json");
+    assert!(
+        doc["closed_prs"].to_string().contains("unlinked-closed"),
+        "{doc}"
+    );
+    assert!(
+        repo.list_branches()
+            .contains(&"unlinked-closed".to_string())
+    );
+
+    let meta = repo.git(&["cat-file", "-p", "refs/branch-metadata/unlinked-closed"]);
+    let meta = TestRepo::stdout(&meta);
+    assert!(
+        meta.contains("\"number\":12") || meta.contains("\"number\": 12"),
+        "{meta}"
+    );
+    assert!(meta.contains("CLOSED"), "{meta}");
+}
+
+#[tokio::test]
+async fn unlinked_branch_with_open_pr_stays_active_and_unlinked() {
+    let (repo, server, tip) = forge_fixture("unlinked-open").await;
+    mount_head_lookup(
+        &server,
+        "unlinked-open",
+        forge_pr_json(13, "unlinked-open", &tip, "open", false),
+    )
+    .await;
+
+    let statuses = sweep_json_statuses(&repo);
+    assert!(
+        statuses.contains(&("unlinked-open".into(), "active".into())),
+        "{statuses:?}"
+    );
+    repo.run_stax_with_env(
+        &["sync", "--json", "--force"],
+        &[("STAX_GITHUB_TOKEN", "test-token")],
+    )
+    .assert_success();
+    assert!(repo.list_branches().contains(&"unlinked-open".to_string()));
+    let meta =
+        TestRepo::stdout(&repo.git(&["cat-file", "-p", "refs/branch-metadata/unlinked-open"]));
+    assert!(!meta.contains("prInfo"), "{meta}");
 }

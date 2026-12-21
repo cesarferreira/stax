@@ -374,7 +374,7 @@ stax sync --force                  # Force sync without prompts; preserve linked
 # A deleted remote head does not make a known CLOSED PR merged. Closed branches stay local; stax sweep --delete --include-closed discards them explicitly.
 # Interactive Sync plan: stax sync/rs only (not refresh/update). After fetch + PR metadata refresh; lists trunk, deletions, restack cascade; skipped with --force, --quiet, or --json.
 # Non-interactive runs (no TTY, e.g. agents/CI): sync/pull/refresh skip the Sync plan and merged-branch deletion prompts; under the default `confirm_delete = true` merged branches are KEPT with a `Next:` hint, and linked-worktree branches are skipped. A dirty tree never prompts without a terminal: `st sync`/`st rs` stop before changing anything (hint: `--stash`); `st pull` (incl. `--no-restack`) and `st refresh` stop unless `--auto-stash-pop`; bare `st get` stops (commit or stash first); `--force` also stashes without a terminal for `st pull --no-restack` and single-stack `st refresh`. Use `stax sync --force` (or `--json --force`) to delete.
-# [sync] confirm_delete = false in config: sync/rs and bare `stax get` delete merged branches without the prompt (linked-worktree branches still ask; --quiet/--json still skip deletions).
+# [sync] confirm_delete = false in config: sync/rs and bare `stax get` delete merged branches without the prompt (linked-worktree branches still ask with a terminal; without one the branch is deleted and its worktree kept, detached; --quiet/--json still skip deletions).
 # [sync] ci_history_interval_days = 3: sync records merged-branch CI timings (for st ci ETAs) at most once per N days; 0 = every sync.
 stax sync --prune                  # Deprecated: accepted for compatibility, emits a stderr warning; use --full instead
 stax sync --full                   # Fetch all remote branches and tags with --prune (slower; default is trunk-only fetch + ls-remote)
@@ -403,7 +403,7 @@ stax sync --get --all-stacks       # Reconcile every tracked branch in every sta
 # --json scripting entry points: stax sync --json --force (delete all merged); stax sync --json (skip deletions needing confirmation); stax sync --dry-run --json (read-only plan); dirty tree → success:false, error.kind:dirty_working_tree, non-zero exit; error message names --stash; stax sync --json --stash succeeds on a dirty tree (stashes before sync, restores after); --json conflicts with --continue.
 # trunk.action values: up_to_date · fast_forwarded · reset · diverged · failed · unknown. On early-bail paths (dirty tree, non-interactive) trunk.action is "unknown" because finalize never runs — intended.
 
-stax sweep                         # Classify ALL local branches (merged/closed-pr/gone/stale/active) — read-only
+stax sweep                         # Classify ALL local branches (merged/closed-pr/gone/stale/active) — read-only; reads live PR state from the forge (incl. head-branch lookup for tracked branches with no PR link), falls back to metadata offline
 stax sweep --delete                # Delete merged/tracked-merged PRs + safe upstream-gone branches; closed PRs stay
 stax sweep --delete --include-closed # Also discard closed-but-unmerged PR branches (confirmed)
 stax sweep --delete --include-stale  # Also delete stale branches

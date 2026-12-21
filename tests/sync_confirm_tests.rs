@@ -439,10 +439,45 @@ fn assert_non_tty_keeps_linked_worktree(prefix: &str, config: Option<&str>) {
 }
 
 #[test]
-fn non_tty_confirm_delete_false_skips_linked_worktree_branch() {
-    assert_non_tty_keeps_linked_worktree(
-        "feat-non-tty-wt-nodel",
-        Some("[sync]\nconfirm_delete = false\n"),
+fn non_tty_confirm_delete_false_deletes_linked_worktree_branch_and_keeps_worktree() {
+    let (repo, feature) = repo_with_merged_feature("feat-non-tty-wt-nodel");
+    let worktree_root = tempfile::tempdir().expect("create worktree root");
+    let worktree = worktree_root.path().join("feature-worktree");
+    assert!(
+        repo.git(&[
+            "worktree",
+            "add",
+            worktree.to_str().expect("utf8 worktree path"),
+            &feature,
+        ])
+        .status
+        .success()
+    );
+    write_home_config(&repo.clean_home(), "[sync]\nconfirm_delete = false\n");
+
+    let out = repo.run_stax(&["sync"]);
+    let stdout = TestRepo::stdout(&out);
+    assert!(
+        out.status.success(),
+        "stdout: {stdout}\nstderr: {}",
+        TestRepo::stderr(&out)
+    );
+    assert!(
+        !branch_exists(&repo, &feature),
+        "merged branch should be deleted: {stdout}"
+    );
+    assert!(worktree.exists(), "linked worktree must be preserved");
+    let head = repo.git(&[
+        "-C",
+        worktree.to_str().expect("utf8 path"),
+        "rev-parse",
+        "--abbrev-ref",
+        "HEAD",
+    ]);
+    assert_ne!(
+        TestRepo::stdout(&head).trim(),
+        feature,
+        "worktree must no longer be on the deleted branch"
     );
 }
 

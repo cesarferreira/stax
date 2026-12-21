@@ -1454,7 +1454,10 @@ impl SyncContext {
         } else if self.delete_confirm_strategy == DeleteConfirmStrategy::BulkNonBlocking {
             if let Some(cleanup) = blocking {
                 if !self.can_prompt {
-                    Ok(SyncBranchDeleteAction::Skip)
+                    // `confirm_delete = false` is an explicit opt-out of confirmation
+                    // and nobody is there to ask: delete the branch but keep the
+                    // linked worktree (detached), exactly like `--force`.
+                    Ok(SyncBranchDeleteAction::PreserveWorktree)
                 } else {
                     choose_linked_worktree_delete_action(branch, cleanup)
                 }
@@ -3607,6 +3610,78 @@ pub(super) async fn fetch_tracked_prs(
     .await
 }
 
+/// Tracked, non-trunk branches with no stored PR number, with their local tips.
+///
+/// These are invisible to `fetch_tracked_prs`; without a head-based lookup a
+/// squash-merged or closed PR for them is never noticed (git ancestry and
+/// patch-ids cannot see squash merges, and the remote branch may be gone).
+/// They are looked up on every sync and sweep until a terminal PR is found, so
+/// the per-run API cost grows with the number of such branches.
+pub(super) fn unlinked_tracked_branches(repo: &GitRepo, stack: &Stack) -> Vec<(String, String)> {
+    stack
+        .branches
+        .iter()
+        .filter(|(name, info)| *name != &stack.trunk && info.pr_number.is_none())
+        .filter_map(|(name, _)| Some((name.clone(), repo.branch_commit(name).ok()?)))
+        .collect()
+}
+
+/// Look up the PR for each unlinked branch by head name. Only a MERGED or
+/// CLOSED PR whose head commit equals the local tip is returned: a reused
+/// branch name or local commits made after the PR must not be mistaken for
+/// the finished PR.
+pub(super) async fn discover_unlinked_prs(
+    client: &ForgeClient,
+    unlinked: Vec<(String, String)>,
+) -> Vec<(String, ForgePrInfo)> {
+    stream::iter(unlinked.into_iter().map(|(name, tip)| async move {
+        let (pr, head_sha) = client.find_latest_pr_by_head(&name).await.ok()??;
+        let terminal =
+            pr.state.eq_ignore_ascii_case("merged") || pr.state.eq_ignore_ascii_case("closed");
+        (terminal && head_sha == tip).then_some((name, pr))
+    }))
+    .buffer_unordered(PR_METADATA_REFRESH_CONCURRENCY)
+    .filter_map(futures_util::future::ready)
+    .collect()
+    .await
+}
+
+/// Overlay live forge PR state onto an in-memory stack without writing metadata.
+/// Used by read-only paths (`sync --dry-run`, `sweep`), which otherwise only
+/// see the PR state stored at the last submit/sync. Silently does nothing when
+/// the forge is unreachable or unauthenticated.
+pub(super) fn patch_stack_pr_states_in_memory(
+    stack: &mut Stack,
+    repo: &GitRepo,
+    config: &Config,
+    show_progress: bool,
+) {
+    let tracked = tracked_prs(stack);
+    let unlinked = unlinked_tracked_branches(repo, stack);
+    if tracked.is_empty() && unlinked.is_empty() {
+        return;
+    }
+    let Some((rt, client)) = init_forge_client(repo, config) else {
+        return;
+    };
+    let timer = LiveTimer::maybe_new(show_progress, "Refresh PR state");
+    let (mut live_prs, discovered) = rt.block_on(async {
+        tokio::join!(
+            fetch_tracked_prs(&client, tracked),
+            discover_unlinked_prs(&client, unlinked)
+        )
+    });
+    live_prs.extend(discovered);
+    LiveTimer::maybe_finish_timed(timer);
+    for (branch_name, live_pr) in live_prs {
+        if let Some(br) = stack.branches.get_mut(&branch_name) {
+            br.pr_number = Some(live_pr.number);
+            br.pr_state = Some(live_pr.state.to_uppercase());
+            br.pr_is_draft = Some(live_pr.is_draft);
+        }
+    }
+}
+
 /// Fetch live PR state from the forge for all tracked branches and update
 /// both branch metadata and CiCache. Called before merged-branch detection
 /// during sync so that operations like `gh pr ready`, `gh pr merge`, or
@@ -3628,7 +3703,8 @@ fn refresh_pr_draft_states(
         }
     };
     let tracked_pr_branches = tracked_prs(&stack);
-    if tracked_pr_branches.is_empty() {
+    let unlinked = unlinked_tracked_branches(repo, &stack);
+    if tracked_pr_branches.is_empty() && unlinked.is_empty() {
         return Ok(None);
     }
 
@@ -3664,7 +3740,17 @@ fn refresh_pr_draft_states(
         }
     };
 
-    for (branch_name, live_pr) in rt.block_on(fetch_tracked_prs(&client, tracked_pr_branches)) {
+    let (live_prs, discovered) = rt.block_on(async {
+        tokio::join!(
+            fetch_tracked_prs(&client, tracked_pr_branches),
+            discover_unlinked_prs(&client, unlinked)
+        )
+    });
+
+    for (branch_name, live_pr) in &discovered {
+        link_discovered_pr(repo, &cache_dir, branch_name, live_pr, tx.as_deref_mut())?;
+    }
+    for (branch_name, live_pr) in live_prs {
         apply_live_pr_state(
             repo,
             &stack,
@@ -3679,13 +3765,65 @@ fn refresh_pr_draft_states(
     Ok(Some(started_at.elapsed()))
 }
 
+/// Write branch metadata, planning/snapshotting it in the sync transaction first
+/// so the change lands in the op receipt and can be undone.
+fn write_metadata_in_tx(
+    repo: &GitRepo,
+    branch_name: &str,
+    meta: &BranchMetadata,
+    mut tx: Option<&mut Transaction>,
+) -> Result<()> {
+    if let Some(tx) = tx.as_deref_mut() {
+        tx.plan_metadata_ref(repo, branch_name)?;
+        tx.snapshot()?;
+    }
+
+    let _ = meta.write(repo.inner(), branch_name);
+
+    if let Some(tx) = tx {
+        // Metadata refs are written by `git update-ref` (subprocess); libgit2's
+        // cached refdb may not see them, so resolve the after-OID the same way
+        // `cleanup_merged_branches` does (see `record_known_after`'s doc comment).
+        let meta_after = repo.workdir().ok().and_then(|workdir| {
+            resolve_ref_oid(workdir, &format!("refs/branch-metadata/{}", branch_name))
+        });
+        tx.record_known_metadata_after(branch_name, meta_after.as_deref());
+    }
+    Ok(())
+}
+
+/// Record a PR found by head-branch lookup on a branch that had no PR link.
+/// Parentage is left alone: the PR is finished, so its base says nothing about
+/// where the branch belongs now.
+fn link_discovered_pr(
+    repo: &GitRepo,
+    cache_dir: &Path,
+    branch_name: &str,
+    live_pr: &ForgePrInfo,
+    tx: Option<&mut Transaction>,
+) -> Result<()> {
+    let pr_state = live_pr.state.to_uppercase();
+    if let Ok(Some(mut meta)) = BranchMetadata::read(repo.inner(), branch_name)
+        && meta.pr_info.is_none()
+    {
+        meta.pr_info = Some(PrInfo {
+            number: live_pr.number,
+            state: pr_state.clone(),
+            is_draft: Some(live_pr.is_draft),
+        });
+        write_metadata_in_tx(repo, branch_name, &meta, tx)?;
+    }
+    let _ = CiCache::update_branch_pr(cache_dir, branch_name, Some(pr_state));
+    Ok(())
+}
+
 fn apply_live_pr_state(
     repo: &GitRepo,
     stack: &Stack,
     cache_dir: &Path,
     branch_name: &str,
     live_pr: &ForgePrInfo,
-    mut tx: Option<&mut Transaction>,
+    tx: Option<&mut Transaction>,
 ) -> Result<()> {
     let pr_state = live_pr.state.to_uppercase();
 
@@ -3729,22 +3867,7 @@ fn apply_live_pr_state(
         // costs two subprocesses per branch. Skipping keeps no-op syncs receipt-free
         // (see sync_undo_tests::sync_that_changes_nothing_leaves_the_previous_receipt_undoable).
         if meta != before {
-            if let Some(tx) = tx.as_deref_mut() {
-                tx.plan_metadata_ref(repo, branch_name)?;
-                tx.snapshot()?;
-            }
-
-            let _ = meta.write(repo.inner(), branch_name);
-
-            if let Some(tx) = tx {
-                // Metadata refs are written by `git update-ref` (subprocess); libgit2's
-                // cached refdb may not see them, so resolve the after-OID the same way
-                // `cleanup_merged_branches` does (see `record_known_after`'s doc comment).
-                let meta_after = repo.workdir().ok().and_then(|workdir| {
-                    resolve_ref_oid(workdir, &format!("refs/branch-metadata/{}", branch_name))
-                });
-                tx.record_known_metadata_after(branch_name, meta_after.as_deref());
-            }
+            write_metadata_in_tx(repo, branch_name, &meta, tx)?;
         }
     }
 
