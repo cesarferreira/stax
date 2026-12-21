@@ -124,7 +124,9 @@ impl BranchMetadata {
         if self.source_remote.is_some() || self.parent_branch_revision.trim().is_empty() {
             return None;
         }
-        let stored = git2::Oid::from_str(self.parent_branch_revision.trim()).ok()?;
+        let stored =
+            git2::Oid::from_str_ext(self.parent_branch_revision.trim(), repo.object_format())
+                .ok()?;
         let parent = repo
             .find_branch(&self.parent_branch_name, git2::BranchType::Local)
             .ok()?

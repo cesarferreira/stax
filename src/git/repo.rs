@@ -51,7 +51,7 @@ impl TrunkPatches {
         let mut patches = HashSet::new();
         for (patch, commit) in pairs {
             if !self.ids.contains(&patch)
-                && let Ok(oid) = git2::Oid::from_str(&commit)
+                && let Ok(oid) = repo.parse_oid(&commit)
             {
                 self.missing.insert(oid);
             }
@@ -340,6 +340,10 @@ struct BranchParentMetadata {
 }
 
 impl GitRepo {
+    pub(crate) fn parse_oid(&self, value: &str) -> Result<git2::Oid, git2::Error> {
+        git2::Oid::from_str_ext(value, self.repo.object_format())
+    }
+
     /// Open the repository at the current directory or any parent
     pub fn open() -> Result<Self> {
         let repo = Repository::discover(".").map_err(|_| {
@@ -1048,8 +1052,8 @@ impl GitRepo {
     /// A short single-parent path proves the exact count without a subprocess.
     /// Stop at merges and bound work on diverged or deep histories.
     fn linear_distance(&self, base: &str, head: &str) -> Option<usize> {
-        let base = git2::Oid::from_str(base).ok()?;
-        let mut tip = git2::Oid::from_str(head).ok()?;
+        let base = self.parse_oid(base).ok()?;
+        let mut tip = self.parse_oid(head).ok()?;
         for distance in 0..=16 {
             if tip == base {
                 return Some(distance);
@@ -1702,7 +1706,7 @@ impl GitRepo {
         tip: &str,
         trunk: Option<&TrunkPatches>,
     ) -> Result<Option<Vec<(String, String)>>> {
-        let tip = git2::Oid::from_str(tip)?;
+        let tip = self.parse_oid(tip)?;
         if trunk.is_some_and(|t| t.missing.contains(&tip)) && tip.to_string() != base {
             return Ok(None);
         }
@@ -2276,7 +2280,8 @@ Use --auto-stash-pop or stash/commit changes first.",
 
     /// Create a new branch at a specific commit SHA
     pub fn create_branch_at_commit(&self, name: &str, commit_sha: &str) -> Result<()> {
-        let oid = git2::Oid::from_str(commit_sha)
+        let oid = self
+            .parse_oid(commit_sha)
             .with_context(|| format!("Invalid commit SHA: {}", commit_sha))?;
         let commit = self
             .repo

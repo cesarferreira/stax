@@ -5653,7 +5653,7 @@ fn restore_stashed_changes(repo: &GitRepo, stashed: bool, quiet: bool) -> Result
 /// `local` is an ancestor of `remote`). Any parse or lookup failure returns false so the
 /// caller falls back to snapshotting.
 fn trunk_move_is_fast_forward(repo: &GitRepo, local: &str, remote: &str) -> bool {
-    let (Ok(local), Ok(remote)) = (git2::Oid::from_str(local), git2::Oid::from_str(remote)) else {
+    let (Ok(local), Ok(remote)) = (repo.parse_oid(local), repo.parse_oid(remote)) else {
         return false;
     };
     local == remote
