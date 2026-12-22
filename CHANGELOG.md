@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.126.0] - 2026-12-22
+
+### 🚀 Features
+
+- *(sync)* Add sync.remove_worktrees to remove linked worktrees without prompting ([#1032](https://github.com/cesarferreira/stax/issues/1032))
+
+### 🐛 Bug Fixes
+
+- Discover SHA-256 repositories and parse their commit IDs ([#1029](https://github.com/cesarferreira/stax/issues/1029))
+
+### 💼 Other
+
+- Allow sync to fetch all tags by default with sync.fetch_tags ([#1027](https://github.com/cesarferreira/stax/issues/1027))
+- Detect merged/closed PRs by head branch in sweep and sync ([#1030](https://github.com/cesarferreira/stax/issues/1030))
+- Unpublished-commit guard and cache for no-PR lookups ([#1031](https://github.com/cesarferreira/stax/issues/1031))
 ## [0.125.0] - 2026-12-16
 
 ### 🚀 Features
@@ -37,6 +52,10 @@ All notable changes to this project will be documented in this file.
 
 - Cover unchanged and deleted submit heads
 - Report and verify merge-base reuse during sync planning
+
+### ⚙️ Miscellaneous Tasks
+
+- Release
 ## [0.124.0] - 2026-12-10
 
 ### 🚀 Features
